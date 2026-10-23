@@ -31,6 +31,7 @@ _Static_assert(MLX5_SQ_WQE_COUNT <= ETH_TX_RING_SIZE,
 #define MLX5_CQE_OPCODE_REQ       0x0u
 #define MLX5_CQE_OPCODE_SIG_ERR   0xCu
 #define MLX5_CQE_OPCODE_REQ_ERR   0xDu
+#define MLX5_CQE_OPCODE_RESP_ERR  0xEu
 #define MLX5_ERR_CQE_OFF_VENDOR_SYND 54u
 #define MLX5_ERR_CQE_OFF_SYNDROME    55u
 
@@ -111,6 +112,21 @@ static inline unsigned mlx5_net_rxq_index(void)
 }
 
 static volatile int s_sq_halted[2][MLX5_NUM_TXQ];
+/* 止めた時刻。MLX5_NET_SQ_HALT_COOLDOWN_MS 過ぎたら、次の送信で 1 回だけ立て直しを試す
+ * (**止めたままにしない**。PLAN_recovery.md の R3。HCA ごとの作り直しは R5)。 */
+static uint64_t s_sq_halted_at[2][MLX5_NUM_TXQ];
+
+/* キュー単位の立ち直りの数(`qerr`)。ほとんど起きないので排他は原子的な加算だけ。 */
+typedef struct {
+    uint32_t sq_recover_ok, sq_recover_fail, sq_halts, sq_halt_retries;
+    uint32_t rq_err_cqe, rq_recover_ok, rq_recover_fail;
+    uint8_t  rq_last_synd, rq_last_vsynd;
+} mlx5_net_rec_stat_t;
+static mlx5_net_rec_stat_t s_rec[2];
+/* 0 = キュー単位の立ち直りをしない(陰性対照、`qerr recover off`)。RQ は ERR のまま、IO キューの QP の
+ * エラーは従来どおりそのキューのジョブを終える。SQ の立ち直り(前からある)と止めた後の再試行は変えない。 */
+volatile int g_queue_recover = 1;
+#define REC_INC(pf, f) __atomic_add_fetch(&s_rec[(pf) & 1].f, 1u, __ATOMIC_RELAXED)
 
 /* **送受信の経路の統計(`nicstat`)。** [PF][コア] ごとに 1 キャッシュラインで持つ
  * (書くのはそのコアだけ。隣のコアの更新で行が無効化されないように)。 */
@@ -158,6 +174,7 @@ static inline unsigned mlx5_net_txq_index(void)
 #define MLX5_NET_SQ_RECOVER_WINDOW_MS    10000u
 #define MLX5_NET_SQ_RECOVER_MAX_ATTEMPTS 3u
 #define MLX5_NET_SQ_RECOVER_PROGRESS_WQES 1000u
+#define MLX5_NET_SQ_HALT_COOLDOWN_MS     10000u
 static int      s_recover_attempts[2][MLX5_NUM_TXQ];
 static uint64_t s_recover_window_start[2][MLX5_NUM_TXQ];
 static uint32_t s_recover_last_cq_cc[2][MLX5_NUM_TXQ];
@@ -179,6 +196,7 @@ static int mlx5_net_pf_index(const mlx5_net_state_t *st)
 }
 
 static int mlx5_net_try_recover(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_net_state_t *st);
+static int mlx5_net_sq_halt_retry(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_net_state_t *st);
 
 /*=================================================================
  * CQ の cc 番目の CQE が HW によって書かれ済みかを判定し、書かれていれば
@@ -714,7 +732,7 @@ static int mlx5_net_send_frags_async(void *priv, const eth_frag_t *frags, unsign
     int pf_index = mlx5_net_pf_index(st);
     unsigned q = mlx5_net_txq_index();
 
-    if (s_sq_halted[pf_index][q]) {
+    if (s_sq_halted[pf_index][q] && mlx5_net_sq_halt_retry(pf_index, q, dev, st) != 0) {
         return -1;
     }
     TS_HOT(TS_MK(TS_FILE_MLX5_NET, TS_FUNC_mlx5_net_send_frags_async, 0),
@@ -749,7 +767,7 @@ static int mlx5_net_send_frags(void *priv, const eth_frag_t *frags, unsigned fra
     int pf_index = mlx5_net_pf_index(st);
     unsigned q = mlx5_net_txq_index();
 
-    if (s_sq_halted[pf_index][q]) {
+    if (s_sq_halted[pf_index][q] && mlx5_net_sq_halt_retry(pf_index, q, dev, st) != 0) {
         return -1;
     }
     if (mlx5_net_sq_wait_room(pf_index, q, dev, st) != 0) {
@@ -812,7 +830,7 @@ static int mlx5_net_send_lso_async(void *priv, const void *hdr, uint16_t hdr_len
     int pf_index = mlx5_net_pf_index(st);
     unsigned q = mlx5_net_txq_index();
 
-    if (s_sq_halted[pf_index][q]) {
+    if (s_sq_halted[pf_index][q] && mlx5_net_sq_halt_retry(pf_index, q, dev, st) != 0) {
         return -1;
     }
     if (payload_len == 0u || payload_len > dev->max_lso_bytes) {
@@ -961,7 +979,9 @@ static int mlx5_net_try_recover(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_
                     "これ以上は諦めます(サーキットブレーカー発動)\n",
                     pf_index, dev->txq[q].sqn, MLX5_NET_SQ_RECOVER_WINDOW_MS / 1000u,
                     (unsigned)s_recover_attempts[pf_index][q]);
+        s_sq_halted_at[pf_index][q] = timer_now();
         s_sq_halted[pf_index][q] = 1;
+        REC_INC(pf_index, sq_halts);
         mlx5_net_dump_sq_debug(pf_index);
         mlx5_monitor_dump_saved();
         return -1;
@@ -975,7 +995,10 @@ static int mlx5_net_try_recover(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_
     int rc = mlx5_recover_sq(dev, q);
     if (rc < 0) {
         uart_printf("[mlx5net] PF%d(sqn=%u): SQ自動復帰に失敗しました\n", pf_index, dev->txq[q].sqn);
+        s_sq_halted_at[pf_index][q] = timer_now();
         s_sq_halted[pf_index][q] = 1;
+        REC_INC(pf_index, sq_recover_fail);
+        REC_INC(pf_index, sq_halts);
         mlx5_net_dump_sq_debug(pf_index);
         mlx5_monitor_dump_saved();
         return -1;
@@ -989,7 +1012,43 @@ static int mlx5_net_try_recover(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_
     mlx5_net_drain_sq_cq(dev, st, q);
     st->sq_pc[q] = 0;
     st->sq_cc[q] = 0;
+    REC_INC(pf_index, sq_recover_ok);
     uart_printf("[mlx5net] PF%d(sqn=%u): SQ自動復帰成功、送信を再試行します\n", pf_index, dev->txq[q].sqn);
+    return 0;
+}
+
+/*=================================================================
+ * 止めた SQ を、止めてから MLX5_NET_SQ_HALT_COOLDOWN_MS 過ぎていれば立て直してみる。
+ * **送信の経路は s_sq_halted が 0 でないときだけここへ来る**(普段の送信には何も足さない)。
+ *
+ * 戻り値:
+ *   0=立て直した(送ってよい)、-1=まだ止めておく
+ * コール元:
+ *   mlx5_net_send_frags(), mlx5_net_send_frags_async(), mlx5_net_send_lso_async(),
+ *   mlx5_net_tx_wait_free_slot()
+ * ===============================================================*/
+static int mlx5_net_sq_halt_retry(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5_net_state_t *st)
+{
+    if (!timeout_ms(s_sq_halted_at[pf_index][q], MLX5_NET_SQ_HALT_COOLDOWN_MS)) return -1;
+    REC_INC(pf_index, sq_halt_retries);
+    uart_printf("[mlx5net] PF%d(sqn=%u): 止めてから %us 経ったので SQ の立て直しを試します\n",
+                pf_index, dev->txq[q].sqn, MLX5_NET_SQ_HALT_COOLDOWN_MS / 1000u);
+    s_recover_attempts[pf_index][q] = 0;
+    s_recover_window_start[pf_index][q] = timer_now();
+    s_sq_halted[pf_index][q] = 0;
+    int rc = mlx5_recover_sq(dev, q);
+    if (rc < 0) {
+        s_sq_halted_at[pf_index][q] = timer_now();
+        s_sq_halted[pf_index][q] = 1;
+        REC_INC(pf_index, sq_recover_fail);
+        return -1;
+    }
+    if (rc == 0) {
+        mlx5_net_drain_sq_cq(dev, st, q);
+        st->sq_pc[q] = 0;
+        st->sq_cc[q] = 0;
+        REC_INC(pf_index, sq_recover_ok);
+    }
     return 0;
 }
 
@@ -1071,6 +1130,71 @@ static inline void mlx5_net_rq_flush_rearm(mlx5_dev_t *dev, mlx5_net_state_t *st
 }
 
 /*=================================================================
+ * **受信キュー(RQ)の立ち直り**(PLAN_recovery.md の R3、Linux の mlx5e_rx_reporter_err_rq_cqe_recover()
+ * と同じ順)。RQ がエラーの CQE を返すと RQ は ERR に落ち、以後は受信が 1 つも来ない。
+ *   1. ERR -> RST(RST で残っている WQE は捨てられ、WQE の数え方が 0 に戻る)
+ *   2. CQ に残っている CQE(flush のエラー)を 50 ms 何も来なくなるまで読み捨てる
+ *   3. 投稿済みの数を全数(MLX5_RQ_NUM_WQES)に戻し、RST -> RDY、ドアベルを書く
+ * WQE の中身(受信バッファの番地)は作ったときのまま使える(スロット i = WQE の番号 i)。
+ * 捨てたフレームは TCP の再送が埋める。失敗したらその場で 3 回までやり直す。
+ * コール元:
+ *   mlx5_net_poll_recv()(そのキューを受け持つコア)
+ * ===============================================================*/
+static void mlx5_net_rq_recover(mlx5_net_state_t *st, unsigned q, uint8_t synd, uint8_t vsynd)
+{
+    mlx5_dev_t *dev = st->dev;
+    const int pf = mlx5_net_pf_index(st);
+    REC_INC(pf, rq_err_cqe);
+    s_rec[pf & 1].rq_last_synd = synd;
+    s_rec[pf & 1].rq_last_vsynd = vsynd;
+    if (!g_queue_recover) {
+        uart_printf("[mlx5net] PF%d RQ%u: 受信のエラー CQE (syndrome=0x%02x)。立て直しは切ってある(qerr recover off)\n",
+                    pf, q, synd);
+        return;
+    }
+    uart_printf("[mlx5net] PF%d RQ%u(rqn=%u): 受信のエラー CQE (syndrome=0x%02x(%s) vendor=0x%02x)。RQ を立て直します\n",
+                pf, q, dev->rxq[q].rqn, synd, mlx5_cqe_syndrome_str(synd), vsynd);
+    for (unsigned attempt = 1; attempt <= 3u; attempt++) {
+        const uint64_t t0 = timer_now();
+        int rc = mlx5_recover_rq(dev, q);
+        if (rc == 1) {   /* RDY のまま(エラー 1 個だけで状態は変わっていない)。受信は続けられる */
+            uart_printf("[mlx5net] PF%d RQ%u: RQ は RDY のまま。そのまま続けます\n", pf, q);
+            return;
+        }
+        if (rc == 0) {
+            uint64_t cq_buf = (uint64_t)dev->rxq[q].cq_buf_cpu;
+            volatile uint32_t *cq_dbr = (volatile uint32_t *)(uintptr_t)dev->rxq[q].cq_dbr_cpu;
+            uint64_t idle = timer_now();
+            unsigned drained = 0;
+            for (;;) {
+                if (mlx5_net_cqe_if_ready(cq_buf, st->rq_cc[q])) {
+                    st->rq_cc[q]++;
+                    *cq_dbr = __builtin_bswap32(st->rq_cc[q] & 0xFFFFFFu);
+                    drained++;
+                    idle = timer_now();
+                } else if (timeout_ms(idle, 50u)) {
+                    break;
+                }
+            }
+            st->rq_posted_ctr[q] = MLX5_RQ_NUM_WQES;
+            st->rq_rearm_pending[q] = 0u;
+            if (mlx5_rq_to_rdy(dev, q) == 0) {
+                mlx5_net_rq_write_dbr(dev, st, q);
+                REC_INC(pf, rq_recover_ok);
+                uart_printf("[mlx5net] PF%d RQ%u: 立て直した(CQ を %u 個読み捨て、%u ms)\n", pf, q, drained,
+                            (unsigned)((timer_now() - t0) / 1000000u));
+                return;
+            }
+        }
+        REC_INC(pf, rq_recover_fail);
+        uart_printf("[mlx5net] PF%d RQ%u: 立て直しに失敗 (%u/3)\n", pf, q, attempt);
+        timer_delay_ms(10u);
+    }
+    uart_printf("[mlx5net] !! PF%d RQ%u: 受信キューを立て直せない。このキューの受信は止まったまま(HCA の作り直しは R5)\n",
+                pf, q);
+}
+
+/*=================================================================
  * nic_ops_t.poll_recv() の実体。前回分の RQ 再武装を済ませてから RQ 用 CQ を
  * 1 件ポーリングし、受信があれば net_buf の data を RQ バッファへ直接向けて
  * (ゼロコピー)返す。CQE の L3/L4 チェックサム検証結果も net_buf へ載せる。
@@ -1097,6 +1221,14 @@ static net_buf_t *mlx5_net_poll_recv(void *priv)
     }
 
     uint8_t opcode = (uint8_t)(cqe[MLX5_CQE_OFF_OP_OWN] >> 4);
+    if (__builtin_expect(opcode == MLX5_CQE_OPCODE_RESP_ERR || opcode == MLX5_CQE_OPCODE_REQ_ERR, 0)) {
+        const uint8_t synd = cqe[MLX5_ERR_CQE_OFF_SYNDROME], vsynd = cqe[MLX5_ERR_CQE_OFF_VENDOR_SYND];
+        st->rq_cc[q]++;
+        volatile uint32_t *cq_dbr = (volatile uint32_t *)(uintptr_t)dev->rxq[q].cq_dbr_cpu;
+        *cq_dbr = __builtin_bswap32(st->rq_cc[q] & 0xFFFFFFu);
+        mlx5_net_rq_recover(st, q, synd, vsynd);
+        return NULL;
+    }
     uint32_t byte_cnt = ((uint32_t)cqe[MLX5_CQE_OFF_BYTE_CNT] << 24) |
                         ((uint32_t)cqe[MLX5_CQE_OFF_BYTE_CNT + 1] << 16) |
                         ((uint32_t)cqe[MLX5_CQE_OFF_BYTE_CNT + 2] << 8) |
@@ -1261,6 +1393,7 @@ static void mlx5_netif_setup(netif_t *ctx, mlx5_net_state_t *st, mlx5_dev_t *dev
             st->sq_cc[q] = 0;
             st->sq_cq_cc[q] = 0;   // CQ consumer(setup/再ブリングアップ時は CQ も新規なので 0 起点)
             s_sq_halted[pfi][q] = 0;
+            s_sq_halted_at[pfi][q] = 0;
             s_recover_attempts[pfi][q] = 0;
             s_recover_window_start[pfi][q] = timer_now();
             s_recover_last_cq_cc[pfi][q] = 0;
@@ -1322,4 +1455,34 @@ int mlx5_net_register_dual(mlx5_dev_t *dev0, mlx5_dev_t *dev1)
     mlx5_monitor_set_devs(dev0, dev1);
     uart_printf("[mlx5net] dual registered: pf0=192.168.101.10 pf1=192.168.101.11 (active=pf0)\n");
     return 0;
+}
+
+/*=================================================================
+ * `qerr` の表示。キュー単位の立ち直りの数と、いま止めている SQ。
+ * ===============================================================*/
+void mlx5_net_recover_stats_dump(void)
+{
+    for (int pf = 0; pf < 2; pf++) {
+        const mlx5_net_rec_stat_t *r = &s_rec[pf];
+        uart_printf("PF%d: SQ 立て直し 成功 %u / 失敗 %u、止めた %u 回、止めた後の再試行 %u 回 | "
+                    "RQ エラー CQE %u、立て直し 成功 %u / 失敗 %u(最後の syndrome 0x%02x vendor 0x%02x)\n",
+                    pf, r->sq_recover_ok, r->sq_recover_fail, r->sq_halts, r->sq_halt_retries,
+                    r->rq_err_cqe, r->rq_recover_ok, r->rq_recover_fail, r->rq_last_synd, r->rq_last_vsynd);
+        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+            if (s_sq_halted[pf][q]) uart_printf("  !! PF%d の SQ%u(core%u)は止めてある\n", pf, q, q);
+        }
+    }
+}
+
+/*=================================================================
+ * **試験用(`qerr <pf> sq|rq <q>`)。** Ethernet の SQ / RQ を ERR にする。次の送信 / 受信の
+ * エラー CQE から立ち直りが走る。
+ * 戻り値:
+ *   0=ERR にした、-1=失敗
+ * ===============================================================*/
+int mlx5_net_inject_err(int pf, int is_sq, unsigned q)
+{
+    mlx5_net_state_t *st = (pf == 0) ? &s_state_pf0 : &s_state_pf1;
+    if (st->dev == NULL) return -1;
+    return mlx5_wq_force_err(st->dev, is_sq, q);
 }

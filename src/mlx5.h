@@ -145,6 +145,7 @@ typedef struct {
     uintptr_t dbr_cpu;     // 旧 dev->qp_dbr_cpu / qp2_dbr_cpu
     uintptr_t cq_buf_cpu;  // 旧 dev->qp_cq_buf_cpu / qp2_cq_buf_cpu
     uintptr_t cq_dbr_cpu;  // 旧 dev->qp_cq_dbr_cpu / qp2_cq_dbr_cpu
+    uint32_t  qpn;         // この枠で今動いている RC QP の番号(0 = 無し)。EQ のエラーの持ち主を引くため
 } mlx5_rcqp_res_t;
 
 typedef struct {
@@ -221,6 +222,14 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only);
 int mlx5_hca_shutdown(mlx5_dev_t *dev, const char *label);
 
 int mlx5_recover_sq(mlx5_dev_t *dev, unsigned q);
+/* RQ の立ち直り(PLAN_recovery.md の R3)。mlx5_recover_rq(): ERR なら RST へ(0)、もう RDY なら 1、ほかは -1。
+ * 呼び出し側が CQ を読み切ってから mlx5_rq_to_rdy() で RDY へ戻す。 */
+int mlx5_recover_rq(mlx5_dev_t *dev, unsigned q);
+int mlx5_rq_to_rdy(mlx5_dev_t *dev, unsigned q);
+/* 試験用: Ethernet の SQ / RQ を RDY -> ERR にする(`qerr`)。 */
+int mlx5_wq_force_err(mlx5_dev_t *dev, int is_sq, unsigned q);
+/* 試験用: RC QP を ERR にする(2ERR_QP。`qerr qp`)。 */
+int mlx5_qp_force_err(mlx5_dev_t *dev, uint32_t qpn);
 
 /* EQ を読む(PLAN_recovery.md の R2)。読んだ EQE の数を返す。**core0 からだけ呼ぶ**
  * (consumer counter をロック無しで進める)。ページ要求には MANAGE_PAGES で答える。 */
@@ -247,6 +256,11 @@ int mlx5_net_register_dual(mlx5_dev_t *dev0, mlx5_dev_t *dev1);
 /* catch-all の FTE の転送先を直接 TIR / RSS TIR で張り替える(受信の分散)。 */
 int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores);
 int mlx5_net_set_rss(unsigned ncores);
+/* キュー単位の立ち直り(PLAN_recovery.md の R3)。`qerr` の表示と、試験用に SQ / RQ を ERR にする。 */
+void mlx5_net_recover_stats_dump(void);
+/* 0 = キュー単位の立ち直り(RQ / RDMA の IO キュー)をしない陰性対照(`qerr recover off`)。既定 1。 */
+extern volatile int g_queue_recover;
+int mlx5_net_inject_err(int pf, int is_sq, unsigned q);
 /* vport の promisc_mc(全マルチキャストの受信)を立てる / 下ろす。 */
 int mlx5_nic_vport_set_allmulti(mlx5_dev_t *dev, int on);
 int mlx5_net_set_allmulti(int on);

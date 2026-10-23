@@ -71,6 +71,8 @@ static nvmetr_inst_t *nvmetr_inst_of(const nvmet_rdma_ctx_t *ctx)
 static void nvmetr_spawn_io_queue(nvmet_rdma_ctx_t *admin_ctx, unsigned idx);
 static void nvmetr_on_io_established(nvmet_rdma_ctx_t *self);
 static void nvmetr_requeue_io(nvmet_rdma_ctx_t *ctx, job_t *self);
+/* IO キューの RC QP のエラーで枠を作り直した回数(`qerr`)。 */
+volatile uint32_t g_nvmetr_qp_fatal_count;
 static void nvmetr_after_auth(nvmet_rdma_ctx_t *ctx);
 static void nvmetr_parse_admin(nvmet_rdma_ctx_t *ctx, const volatile uint8_t *rb, nvmet_rdma_pl_pending_t *p);
 static void nvmetr_parse_io(nvmet_rdma_ctx_t *ctx, const volatile uint8_t *rb, nvmet_rdma_pl_pending_t *p,
@@ -1136,6 +1138,18 @@ static int nvmetr_check_gsi_disconnect(nvmet_rdma_ctx_t *ctx, job_t *self)
         return 0;
     }
 
+    /* RC QP がエラーになった IO キューの相手へ DREQ を送り、その枠を受け皿に戻させる(R3)。
+     * GSI への送信はこのコアに限る(DREP の送信と同じ)。DREP は待たない。 */
+    for (int k = 0; k < s_standalone_io_spawned && k < (int)NVMET_RDMA_IO_QUEUES; k++) {
+        nvmet_rdma_ctx_t *io = &s_standalone_io_ctx[k];
+        if (io->qp_fatal == 1) {
+            if (io->cm.established && io->cm.gsi_qp != NULL) (void)rdma_cm_disconnect(&io->cm, 0u);
+            io->cm.established = 0;
+            io->qp_fatal = 2;
+            io->requeue = 1;
+        }
+    }
+
     /* GSI の CQ を直接のぞかず、rdma_cm.c の振り分けから DREQ だけを受け取る。
      * 以前は直接ポーリングして DREQ 以外を捨てていたので、IO キューの CM が
      * 待っている RTU を横取りして 3 秒待たせていた(段階 C で RDMA の認証つき
@@ -1425,6 +1439,9 @@ job_result_t nvmet_rdma_job_step(job_t *self)
         ctx->requeue = 0;
         nvmetr_requeue_io(ctx, self);
         return JOB_WAITING;
+    }
+    if (ctx->qp_fatal) {
+        return JOB_WAITING;   /* QP はエラー。admin のジョブが DREQ を送って requeue を立てるのを待つ */
     }
 
     switch (self->state) {
@@ -1727,9 +1744,18 @@ job_result_t nvmet_rdma_job_step(job_t *self)
                                 (unsigned)pp->io_slba, pp->ksgl_len);
                 }
                 if (ctx->queue_id == 0 && ctx->self_label != NULL) {
-                    uart_printf("[!] nvmet-rdma: RC QPエラーを切断とみなし、次の接続を待ちます\n");
+                    uart_printf("[!] nvmet-rdma: RC QPエラーを切断とみなし、相手に DREQ を送って次の接続を待ちます\n");
+                    (void)rdma_cm_disconnect(&ctx->cm, 0u);   /* 送らないと相手は再送が尽きるまで気付かない */
                     nvmetr_reset_admin_for_reconnect(ctx, self);
                     return ctx->failed ? JOB_DONE : JOB_WAITING;
+                }
+                if (ctx->queue_id != 0 && s_standalone_admin_ctx_for_io != NULL && g_queue_recover) {
+                    /* IO キューだけを畳む: admin のジョブ(GSI を持つコア)が DREQ を送り、この枠を受け皿に戻す。 */
+                    uart_printf("[!] nvmet-rdma: IOキュー%u の RC QP がエラー。相手に切断を知らせて枠を作り直します\n",
+                                ctx->queue_id);
+                    __atomic_add_fetch(&g_nvmetr_qp_fatal_count, 1u, __ATOMIC_RELAXED);
+                    ctx->qp_fatal = 1;
+                    return JOB_WAITING;
                 }
                 ctx->failed = 1;
                 return JOB_DONE;
@@ -2034,6 +2060,7 @@ static void nvmetr_requeue_io(nvmet_rdma_ctx_t *ctx, job_t *self)
     ctx->cm.is_active   = 0;
     ctx->established = 0;
     ctx->failed      = 0;
+    ctx->qp_fatal    = 0;
     self->state = NVMETR_ST_CM_SPAWN;
     uart_printf("[nvmet-rdma] IOキュー%u をホストが切ったので、同じ枠の受け皿に戻します\n", ctx->queue_id);
 }

@@ -217,6 +217,10 @@ struct nvmet_rdma_ctx {
     /* IO キューだけが DREQ で切られたとき admin のジョブが立てる。IO キューのジョブが自分の QP を捨てて
      * 同じ枠の受け皿(CM_SPAWN)へ戻る(admin を残したまま qpair を作り直すホスト = SPDK の bdev_nvme のため)。 */
     volatile int requeue;
+    /* IO キューの RC QP がエラーになった(PLAN_recovery.md の R3)。1 = IO キューのジョブが立てる(以後 QP に
+     * 触らない)、2 = admin のジョブが相手へ DREQ を送って requeue を立てた。requeue で 0 に戻る。
+     * DREQ を IO キューのジョブから送らないのは、GSI への送信を admin のコアに限るため。 */
+    volatile int qp_fatal;
 
     int pipeline_enabled;
 
@@ -242,5 +246,8 @@ job_result_t nvmet_rdma_job_step(job_t *self);
 /* 終了の手順用: 確立している全キューへ CM の DREQ を送る(IO キュー -> admin の順)。
  * **ワーカを止めた後に呼ぶ**(GSI をこのスレッドが直接回す)。送った本数を返す。 */
 unsigned nvmet_rdma_shutdown(void);
+
+/* IO キューの RC QP のエラーで枠を作り直した回数(PLAN_recovery.md の R3、`qerr`)。 */
+extern volatile uint32_t g_nvmetr_qp_fatal_count;
 
 #endif /* NVMET_RDMA_H */

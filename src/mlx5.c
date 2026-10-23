@@ -1662,6 +1662,7 @@ static uint32_t eqe_be32(const uint8_t *p)
  * **R2 では記録と表示だけ**(キューの立て直しは R3、リンクの追従は R4、HCA の作り直しは R5)。
  * ページ要求だけはここで答える。
  * ===============================================================*/
+static void mlx5_eq_print_owner(const mlx5_dev_t *dev, unsigned kind, uint32_t num);
 static void mlx5_eq_handle(mlx5_dev_t *dev, const uint8_t *e)
 {
     mlx5_eq_stat_t *st = &s_eq_stat[dev->pf_index & 1u];
@@ -1694,6 +1695,7 @@ static void mlx5_eq_handle(mlx5_dev_t *dev, const uint8_t *e)
         lg.num = eqe_be32(d) & 0xffffffu;
         lg.aux = d[11];
         uart_printf("[eq] %s: !! CQ_ERROR cqn=%u syndrome=0x%02x\n", pf, lg.num, lg.aux);
+        mlx5_eq_print_owner(dev, 3u, lg.num);
         break;
     case MLX5_EVT_WQ_CATAS_ERROR:
     case MLX5_EVT_WQ_INVAL_REQ:
@@ -1704,6 +1706,7 @@ static void mlx5_eq_handle(mlx5_dev_t *dev, const uint8_t *e)
         lg.num = eqe_be32(d + 24) & 0xffffffu;
         uart_printf("[eq] %s: !! %s %s=%u\n", pf, mlx5_evt_name(type),
                     lg.aux == 0u ? "qpn" : lg.aux == 1u ? "rqn" : lg.aux == 2u ? "sqn" : "num", lg.num);
+        mlx5_eq_print_owner(dev, lg.aux, lg.num);
         break;
     case MLX5_EVT_PORT_MODULE:
         /* module_status: 1=挿さって使える / 2=抜けた / 3=エラー(error_type はこのときだけ意味がある)。 */
@@ -1782,6 +1785,33 @@ static void mlx5_eq_answer_pages(mlx5_dev_t *dev, mlx5_eq_stat_t *st)
         st->page_reclaim_req++;
         uart_printf("[eq] %s: FW がページの返却を申し出た (%d ページ)。預けたままにする\n", pf, (int)n);
     }
+}
+
+/*=================================================================
+ * EQ のエラーイベントの番号から持ち主を引いて表示する。kind: 0=QP / 1=RQ / 2=SQ(mlx5_eqe_qp_srq の type)、
+ * 3=CQ。Ethernet の SQ / RQ と、RC QP の枠(dev->rcqp[k].qpn)だけを知っている。
+ * ===============================================================*/
+static void mlx5_eq_print_owner(const mlx5_dev_t *dev, unsigned kind, uint32_t num)
+{
+    if (kind == 2u) {
+        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++)
+            if (dev->txq[q].sqn == num) { uart_printf("      持ち主: Ethernet の SQ%u(core%u の送信)\n", q, q); return; }
+    } else if (kind == 1u) {
+        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++)
+            if (dev->rxq[q].rqn == num) { uart_printf("      持ち主: Ethernet の RQ%u\n", q); return; }
+    } else if (kind == 0u) {
+        for (unsigned k = 0; k < MLX5_NUM_RCQP; k++)
+            if (dev->rcqp[k].qpn != 0 && dev->rcqp[k].qpn == num) {
+                uart_printf("      持ち主: RC QP の枠 %u(NVMe-oF RDMA 0〜5 / iSER 6・8〜14 / rshort 15)\n", k);
+                return;
+            }
+    } else {
+        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++)
+            if (dev->txq[q].cqn == num) { uart_printf("      持ち主: Ethernet の SQ%u の CQ\n", q); return; }
+        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++)
+            if (dev->rxq[q].cqn == num) { uart_printf("      持ち主: Ethernet の RQ%u の CQ\n", q); return; }
+    }
+    uart_printf("      持ち主: 不明(GSI か、控えていない QP / CQ)\n");
 }
 
 /* consumer counter を FW へ知らせる(arm しない)。 */
@@ -2149,6 +2179,7 @@ static int mlx5_create_tis(mlx5_dev_t *dev, uint32_t tdn, uint32_t *out_tisn) {
 #define MLX5_WQ_END_PAD_MODE_ALIGN 1u
 #define MLX5_RQC_STATE_RST         0u
 #define MLX5_RQC_STATE_RDY         1u
+#define MLX5_RQC_STATE_ERR         3u
 
 /*=================================================================
  * CREATE_RQ で受信キューを作る。単一の CYCLIC WQ で、各 WQE が専用の受信
@@ -2265,7 +2296,25 @@ static int mlx5_create_rq(mlx5_dev_t *dev, unsigned rxq_idx, uint32_t cqn, uint3
  * コール元:
  *   mlx5_hca_bringup()
  * ===============================================================*/
+static int mlx5_modify_rq_state(mlx5_dev_t *dev, uint32_t rqn, uint8_t cur_state, uint8_t new_state);
 static int mlx5_modify_rq_to_rdy(mlx5_dev_t *dev, uint32_t rqn) {
+    return mlx5_modify_rq_state(dev, rqn, MLX5_RQC_STATE_RST, MLX5_RQC_STATE_RDY);
+}
+
+/*=================================================================
+ * MODIFY_RQ で RQ の状態を遷移させる(RST -> RDY、RDY -> ERR、ERR -> RST)。
+ *
+ * 引数:
+ *   dev       - 対象 HCA
+ *   rqn       - 対象 RQ
+ *   cur_state - 現在の状態
+ *   new_state - 遷移先の状態
+ * 戻り値:
+ *   0=成功、-1=コマンド失敗
+ * コール元:
+ *   mlx5_modify_rq_to_rdy(), mlx5_recover_rq(), mlx5_rq_to_rdy(), mlx5_wq_force_err()
+ * ===============================================================*/
+static int mlx5_modify_rq_state(mlx5_dev_t *dev, uint32_t rqn, uint8_t cur_state, uint8_t new_state) {
     uint8_t in[272];
     for (unsigned i = 0; i < sizeof(in); i++) {
         in[i] = 0;
@@ -2273,12 +2322,12 @@ static int mlx5_modify_rq_to_rdy(mlx5_dev_t *dev, uint32_t rqn) {
     in[0] = (uint8_t)(MLX5_CMD_OP_MODIFY_RQ >> 8);
     in[1] = (uint8_t)(MLX5_CMD_OP_MODIFY_RQ & 0xffu);
 
-    in[8] = (uint8_t)(MLX5_RQC_STATE_RST << 4); // rq_state(現在の状態)
+    in[8] = (uint8_t)(cur_state << 4); // rq_state(現在の状態)
     in[9] = (uint8_t)(rqn >> 16);
     in[10] = (uint8_t)(rqn >> 8);
     in[11] = (uint8_t)rqn;
 
-    in[32 + 1] = (uint8_t)(MLX5_RQC_STATE_RDY << 4); // ctx.state(新しい状態)
+    in[32 + 1] = (uint8_t)(new_state << 4); // ctx.state(新しい状態)
 
     uint8_t out[16];
     int rc = mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out));
@@ -2290,7 +2339,8 @@ static int mlx5_modify_rq_to_rdy(mlx5_dev_t *dev, uint32_t rqn) {
     if (status != 0) {
         uint32_t syndrome = ((uint32_t)out[4] << 24) | ((uint32_t)out[5] << 16) |
                              ((uint32_t)out[6] << 8) | out[7];
-        uart_printf("mlx5: MODIFY_RQ: command status=0x%02x syndrome=0x%08x\n", status, syndrome);
+        uart_printf("mlx5: MODIFY_RQ(rqn=%u, %u->%u): command status=0x%02x syndrome=0x%08x\n",
+                    rqn, cur_state, new_state, status, syndrome);
         return -1;
     }
     return 0;
@@ -3360,6 +3410,7 @@ int mlx5_qp_create_rc_ex(mlx5_dev_t *dev, mlx5_qp_t *qp, uint8_t qp_index, uint8
         return -1;
     }
     qp->qpn = ((uint32_t)out[9] << 16) | ((uint32_t)out[10] << 8) | out[11];
+    dev->rcqp[mlx5_rcqp_slot(qp)].qpn = qp->qpn;
     uart_printf("mlx5qp: CREATE_QP ok: qpn=%u local_psn=%u cqn=%u pdn=%u uarn=%u mkey=0x%08x\n",
                 qp->qpn, qp->local_psn, qp->cqn, qp->pdn, qp->uarn, qp->mkey);
     return 0;
@@ -3715,6 +3766,8 @@ static int mlx5_destroy_obj24(mlx5_dev_t *dev, uint16_t opcode, uint32_t id, con
  * ===============================================================*/
 int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
     int failed = 0;
+
+    if (qp->qpn != 0 && dev->rcqp[mlx5_rcqp_slot(qp)].qpn == qp->qpn) dev->rcqp[mlx5_rcqp_slot(qp)].qpn = 0;
 
     if (qp->qpn != 0) {
         if (mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_QP, qp->qpn, "DESTROY_QP") != 0) {
@@ -5041,6 +5094,72 @@ int mlx5_recover_sq(mlx5_dev_t *dev, unsigned q) {
         return -1;
     }
     uart_printf("mlx5: SQ(sqn=%u) 復帰完了、RDYへ戻りました\n", dev->txq[q].sqn);
+    return 0;
+}
+
+/*=================================================================
+ * Ethernet の RQ がエラー CQE を返したときの立ち直りの前半(Linux の mlx5e_flush_rq() と同じ順:
+ * ERR -> RST、CQ を読み切る、RST -> RDY、WQE を投稿し直す)。ここは ERR -> RST まで。
+ *
+ * 戻り値:
+ *   0=RST にした(呼び出し側が CQ を読み切って mlx5_rq_to_rdy() を呼ぶ)、
+ *   1=もう RDY(何もしていない)、-1=問い合わせ・遷移の失敗か想定外の状態
+ * コール元:
+ *   mlx5_net_rq_recover()
+ * ===============================================================*/
+int mlx5_recover_rq(mlx5_dev_t *dev, unsigned q) {
+    uint8_t state = 0xFFu;
+    if (mlx5_query_wq_state(dev, MLX5_CMD_OP_QUERY_RQ, dev->rxq[q].rqn, &state, NULL, NULL) != 0) {
+        uart_printf("mlx5: RQ(rqn=%u) recovery: QUERY_RQ失敗\n", dev->rxq[q].rqn);
+        return -1;
+    }
+    if (state == MLX5_RQC_STATE_RDY) return 1;
+    if (state != MLX5_RQC_STATE_ERR) {
+        uart_printf("mlx5: RQ(rqn=%u) recovery: 想定外の状態(state=%u)\n", dev->rxq[q].rqn, state);
+        return -1;
+    }
+    return mlx5_modify_rq_state(dev, dev->rxq[q].rqn, MLX5_RQC_STATE_ERR, MLX5_RQC_STATE_RST);
+}
+
+/* RQ を RST -> RDY に戻す(mlx5_recover_rq() の後半)。 */
+int mlx5_rq_to_rdy(mlx5_dev_t *dev, unsigned q) {
+    return mlx5_modify_rq_state(dev, dev->rxq[q].rqn, MLX5_RQC_STATE_RST, MLX5_RQC_STATE_RDY);
+}
+
+/*=================================================================
+ * **試験用。** Ethernet の SQ / RQ を RDY -> ERR にする。ERR になった SQ / RQ は、残っている
+ * WQE と次に投稿した WQE をエラー(flush)の CQE で返すので、受信 / 送信の経路の立ち直りが走る。
+ * コール元:
+ *   shell_dispatch() の qerr
+ * ===============================================================*/
+int mlx5_wq_force_err(mlx5_dev_t *dev, int is_sq, unsigned q) {
+    if (is_sq) {
+        if (q >= MLX5_NUM_TXQ) return -1;
+        return mlx5_modify_sq_state(dev, dev->txq[q].sqn, MLX5_SQC_STATE_RDY, MLX5_SQC_STATE_ERR);
+    }
+    if (q >= MLX5_NUM_RXQ) return -1;
+    return mlx5_modify_rq_state(dev, dev->rxq[q].rqn, MLX5_RQC_STATE_RDY, MLX5_RQC_STATE_ERR);
+}
+
+#define MLX5_CMD_OP_2ERR_QP 0x507u
+/*=================================================================
+ * **試験用。** RC QP を ERR にする(2ERR_QP、入力は 16 バイト、qpn は byte 9-11。
+ * struct mlx5_ifc_qp_2err_in_bits)。ERR の QP は投稿済みの WQE を flush のエラー CQE で返す。
+ * コール元:
+ *   shell_dispatch() の qerr qp
+ * ===============================================================*/
+int mlx5_qp_force_err(mlx5_dev_t *dev, uint32_t qpn) {
+    uint8_t in[16] = {0}, out[16] = {0};
+    in[0] = (uint8_t)(MLX5_CMD_OP_2ERR_QP >> 8);
+    in[1] = (uint8_t)(MLX5_CMD_OP_2ERR_QP & 0xffu);
+    in[9] = (uint8_t)(qpn >> 16);
+    in[10] = (uint8_t)(qpn >> 8);
+    in[11] = (uint8_t)qpn;
+    if (mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0) return -1;
+    if (out[0] != 0) {
+        uart_printf("mlx5: 2ERR_QP(qpn=%u): status=0x%02x\n", qpn, out[0]);
+        return -1;
+    }
     return 0;
 }
 

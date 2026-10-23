@@ -1002,6 +1002,7 @@ int rdma_cm_disconnect(rdma_cm_ctx_t *ctx, uint32_t wait_ms) {
     }
     uart_printf("rdma_cm: DREQ sent (local_comm_id=0x%08x remote_comm_id=0x%08x)\n",
                 ctx->local_comm_id, ctx->remote_comm_id);
+    if (wait_ms == 0u) return 1;   /* 送るだけ(DREP は誰も受け取らず、rdma_cm の振り分けが 3 秒で捨てる) */
 
     uint64_t start = timer_now();
     while (!timeout_ms(start, wait_ms)) {

@@ -7476,6 +7476,50 @@ static void shell_dispatch(char *line, int s0, int s1)
         mlx5_eq_poll(&s_dev1);
         mlx5_eq_stat_dump(&s_dev0, "PF0", clear);
         mlx5_eq_stat_dump(&s_dev1, "PF1", clear);
+    } else if (strncmp(line, "qerr", 4) == 0) {
+        /* qerr                       -- キュー単位の立ち直りの数と、動いている RC QP の枠(PLAN_recovery.md の R3)
+         * qerr <pf0|pf1> sq|rq <q>   -- 試験用: Ethernet の SQ / RQ を ERR にする(次の送信 / 受信から立ち直る)
+         * qerr <pf0|pf1> qp <枠>     -- 試験用: その枠の RC QP を ERR にする(2ERR_QP) */
+        const char *a = line + 4;
+        while (*a == ' ') a++;
+        if (strncmp(a, "recover", 7) == 0) {
+            const char *v = a + 7;
+            while (*v == ' ') v++;
+            if (strncmp(v, "on", 2) == 0) g_queue_recover = 1;
+            else if (strncmp(v, "off", 3) == 0) g_queue_recover = 0;
+            uart_printf("qerr: キュー単位の立ち直り = %s\n", g_queue_recover ? "on" : "off(陰性対照)");
+        } else if (*a == 0) {
+            uart_printf("キュー単位の立ち直り = %s\n", g_queue_recover ? "on" : "off(陰性対照)");
+            mlx5_net_recover_stats_dump();
+            uart_printf("RDMA ターゲット: IO キューの QP のエラーで枠を作り直した回数 %u\n",
+                        (unsigned)g_nvmetr_qp_fatal_count);
+            mlx5_dev_t *devs[2] = { &s_dev0, &s_dev1 };
+            for (int p = 0; p < 2; p++)
+                for (unsigned k = 0; k < MLX5_NUM_RCQP; k++)
+                    if (devs[p]->rcqp[k].qpn) uart_printf("  PF%d RC QP の枠 %u: qpn=%u\n", p, k, devs[p]->rcqp[k].qpn);
+        } else {
+            int pf = -1;
+            if (strncmp(a, "pf0", 3) == 0) pf = 0;
+            else if (strncmp(a, "pf1", 3) == 0) pf = 1;
+            const char *b = (pf >= 0) ? a + 3 : a;
+            while (*b == ' ') b++;
+            const int is_sq = strncmp(b, "sq", 2) == 0, is_rq = strncmp(b, "rq", 2) == 0, is_qp = strncmp(b, "qp", 2) == 0;
+            const char *c = b + 2;
+            while (*c == ' ') c++;
+            const unsigned n = (unsigned)strtoul(c, NULL, 10);
+            if (pf < 0 || !(is_sq || is_rq || is_qp) || *c == 0) {
+                uart_printf("qerr: 使い方 qerr | qerr <pf0|pf1> sq|rq <キュー> | qerr <pf0|pf1> qp <枠>\n");
+            } else if (is_qp) {
+                mlx5_dev_t *d = pf ? &s_dev1 : &s_dev0;
+                const uint32_t qpn = (n < MLX5_NUM_RCQP) ? d->rcqp[n].qpn : 0u;
+                if (qpn == 0) uart_printf("qerr: PF%d の枠 %u に RC QP は無い\n", pf, n);
+                else uart_printf("qerr: PF%d 枠 %u(qpn=%u)を ERR にした -> %s\n", pf, n, qpn,
+                                 mlx5_qp_force_err(d, qpn) == 0 ? "ok" : "失敗");
+            } else {
+                uart_printf("qerr: PF%d %s%u を ERR にした -> %s\n", pf, is_sq ? "SQ" : "RQ", n,
+                            mlx5_net_inject_err(pf, is_sq, n) == 0 ? "ok" : "失敗");
+            }
+        }
     } else if (strncmp(line, "nicstat", 7) == 0) {
         /* nicstat [clear] -- PAUSE・NIC の捨て・受信キューの WQE 切れ・送信キューの空き待ち・TCP の再送
          * (前回の clear からの差分)。性能が落ちたときに「線が止められていたか / どこで捨てたか」を見る */
