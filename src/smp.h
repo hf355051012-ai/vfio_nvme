@@ -32,6 +32,11 @@ int smp_boot_core(unsigned core);
 int smp_boot_cores_upto(unsigned n);
 /* 終了の手順用: 全ワーカを止めて待つ。戻り値は止まらなかったワーカの数。 */
 unsigned smp_halt_workers(unsigned limit_ms);
+/* smp_halt_workers() で止めたワーカを動かし直す(HCA の作り直しの後。R5)。 */
+void smp_resume_workers(void);
+/* 待ちのループの中で止まる点(R5)。g_smp_halt_req が立っているときだけ呼ぶ。 */
+extern volatile int g_smp_halt_req;
+void smp_halt_point(void);
 
 #if defined(__x86_64__)
 /* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**

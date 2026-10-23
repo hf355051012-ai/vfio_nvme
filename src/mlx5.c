@@ -729,6 +729,7 @@ static int mlx5_cmdq_init(mlx5_dev_t *dev) {
     }
 
     uint64_t cmdq_dma = mlx5_dma_addr(S_CMDQ(dev));
+    dev->cmdq_dma = cmdq_dma;
     mlx5_write32(dev, MLX5_ISEG_CMDQ_ADDR_H, (uint32_t)(cmdq_dma >> 32));
     mlx5_write32(dev, MLX5_ISEG_CMDQ_ADDR_L_SZ, (uint32_t)cmdq_dma);
     dma_wmb();
@@ -752,6 +753,9 @@ static int mlx5_cmd_exec(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len
 }
 
 static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len) {
+    /* **死んだと判定した HCA にはコマンドを出さない**(R5)。出すと 1 回ごとに 2 秒待ち、
+     * 作り直しの前に全コアを止めるのが間に合わなくなる。 */
+    if (dev->hca_dead) return -1;
     if (out_len > MLX5_CMD_MBOX_CHAIN_MAX) {
         uart_printf("mlx5: cmd_exec: out_len=%u exceeds mailbox chain support (max %u)\n",
                     out_len, MLX5_CMD_MBOX_CHAIN_MAX);
@@ -841,9 +845,11 @@ static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t
     while (lay->status_own & MLX5_CMD_OWNER_HW) {
         if (timeout_ms(start, MLX5_CMD_TIMEOUT_MS)) {
             uart_printf("mlx5: cmd_exec: opcode=0x%x timed out waiting for completion\n", opcode);
+            dev->cmd_timeouts++;
             return -1;
         }
     }
+    dev->cmd_timeouts = 0;
 
     uint8_t delivery_status = (uint8_t)(lay->status_own >> 1);
     if (delivery_status != 0) {
@@ -2804,6 +2810,71 @@ int mlx5_port_oper_up(mlx5_dev_t *dev)
     uint8_t oper = 0xFFu;
     if (mlx5_query_port_oper_status(dev, &oper) != 0) return -1;
     return oper == 1u ? 1 : 0;
+}
+
+/*=================================================================
+ * HCA の健康診断(R5)。Linux の mlx5_health_check_fatal_sensors() と poll_health() に
+ * 合わせた読み方で、作り直しが要る状態かを返す。core0 の監視ジョブが 100 ms ごとに呼ぶ。
+ *
+ *  - PCI: health の fw_ver(init segment の 0x230)が 0xFFFFFFFF(PCIe の向こうに装置が見えない)
+ *  - NIC_IFC: cmdq_addr_l_sz の bit 10:8 が DISABLED(1)か SW_RESET(7)
+ *  - SYND: health の synd(0x23d)が 0 以外で、rfr_severity(0x238)の bit7(リセットを求める)が立つ
+ *  - CMDQ: 自分が登録した cmdq のアドレスを FW が覚えていない(誰かが FLR した)
+ *  - CMD: コマンドが 2 回続けて待ち切れた
+ *
+ * health_counter(0x1010、毎秒約 120 増える)が 3 秒止まったのは**記録だけ**する
+ * (Linux も報告だけで、これだけでは作り直さない)。
+ *
+ * 引数:
+ *   dev   - 対象 HCA
+ *   stall - NULL でなければ「health_counter が止まっている」を返す
+ * 戻り値:
+ *   MLX5_HEALTH_* の論理和(0 = 作り直しは要らない)
+ * コール元:
+ *   main.c の app_hca_watch()
+ * ===============================================================*/
+#define MLX5_ISEG_HEALTH_RFR    0x238u   // rfr_severity(上位 8 ビット)
+#define MLX5_ISEG_HEALTH_SYND   0x23cu   // irisc_index | synd | ext_synd
+#define MLX5_ISEG_HEALTH_FW_VER 0x230u
+#define MLX5_ISEG_HEALTH_CTR    0x1010u
+unsigned mlx5_health_poll(mlx5_dev_t *dev, int *stall)
+{
+    static uint32_t s_prev[2];
+    static uint64_t s_prev_at[2];
+    const unsigned pf = dev->pf_index & 1u;
+    unsigned r = 0;
+    if (mlx5_read32(dev, MLX5_ISEG_HEALTH_FW_VER) == 0xffffffffu) return MLX5_HEALTH_PCI;
+    const uint32_t lsz = mlx5_read32(dev, MLX5_ISEG_CMDQ_ADDR_L_SZ);
+    const unsigned ifc = (lsz >> 8) & 7u;
+    if (ifc == 1u || ifc == 7u) r |= MLX5_HEALTH_NIC_IFC;
+    const uint32_t hi = mlx5_read32(dev, MLX5_ISEG_CMDQ_ADDR_H);
+    if (dev->cmdq_dma != 0 &&
+        (hi != (uint32_t)(dev->cmdq_dma >> 32) || (lsz & 0xFFFFF000u) != ((uint32_t)dev->cmdq_dma & 0xFFFFF000u))) {
+        r |= MLX5_HEALTH_CMDQ;
+    }
+    const uint8_t synd = (uint8_t)((mlx5_read32(dev, MLX5_ISEG_HEALTH_SYND) >> 16) & 0xffu);
+    const uint8_t rfr  = (uint8_t)(mlx5_read32(dev, MLX5_ISEG_HEALTH_RFR) >> 24);
+    if (synd != 0u && (rfr & 0x80u)) r |= MLX5_HEALTH_SYND;
+    if (dev->cmd_timeouts >= 2u) r |= MLX5_HEALTH_CMD;
+    if (stall) {
+        const uint32_t c = mlx5_read32(dev, MLX5_ISEG_HEALTH_CTR);
+        const uint64_t now = timer_now();
+        if (c != s_prev[pf] || s_prev_at[pf] == 0) { s_prev[pf] = c; s_prev_at[pf] = now; }
+        *stall = timeout_ms(s_prev_at[pf], 3000u) ? 1 : 0;
+    }
+    return r;
+}
+
+/* 理由のビットを文字にする(表示用)。 */
+const char *mlx5_health_str(unsigned r)
+{
+    if (r & MLX5_HEALTH_PCI)     return "PCIe の向こうに見えない(fw_ver が全 1)";
+    if (r & MLX5_HEALTH_CMDQ)    return "cmdq のアドレスが消えた(FLR された)";
+    if (r & MLX5_HEALTH_NIC_IFC) return "NIC_IFC が DISABLED / SW_RESET";
+    if (r & MLX5_HEALTH_SYND)    return "FW の致命的エラー(synd + RFR)";
+    if (r & MLX5_HEALTH_CMD)     return "コマンドが続けて待ち切れた";
+    if (r & MLX5_HEALTH_INJECT)  return "試験(hcafault)";
+    return "-";
 }
 
 #define MLX5_REG_PMTU 0x5003u

@@ -157,6 +157,9 @@ typedef struct {
     uint32_t eqn;
     uint32_t eq_cc;         // EQ の consumer counter(読んだ EQE の数)。CREATE_EQ で 0 に戻す
     uint64_t eq_mask;       // CREATE_EQ の event_bitmask[0](購読しているイベントの種別)
+    uint64_t cmdq_dma;      // cmdq の DMA アドレス(R5: FW が覚えているかで FLR を見分ける)
+    volatile uint8_t hca_dead; // R5: 致命的と判定した。コマンドを出さず、送信の空き待ちもすぐ抜ける
+    uint32_t cmd_timeouts;  // 続けて待ち切れたコマンドの数(成功で 0 に戻す)
     uint32_t pdn;
     uint32_t mkey;
     mlx5_rxq_t rxq[MLX5_NUM_RXQ];  // RX キュー配列(旧 cqn/rqn/tirn/rq_*_cpu を集約)
@@ -248,6 +251,16 @@ int mlx5_port_oper_up(mlx5_dev_t *dev);
 /* RC QP の ack timeout(4.096 us x 2^N)。`rdmaacktmo`。 */
 extern volatile uint8_t g_mlx5_ack_timeout;
 
+/* HCA の健康診断(R5)。作り直しが要る理由のビット。 */
+#define MLX5_HEALTH_PCI     0x01u   /* fw_ver が全 1(PCIe の向こうに見えない) */
+#define MLX5_HEALTH_NIC_IFC 0x02u   /* NIC_IFC が DISABLED / SW_RESET */
+#define MLX5_HEALTH_SYND    0x04u   /* FW の致命的エラー(synd + RFR) */
+#define MLX5_HEALTH_CMDQ    0x08u   /* 登録した cmdq のアドレスが消えた(FLR された) */
+#define MLX5_HEALTH_CMD     0x10u   /* コマンドが続けて待ち切れた */
+#define MLX5_HEALTH_INJECT  0x80u   /* 試験で注入した */
+unsigned mlx5_health_poll(mlx5_dev_t *dev, int *stall);
+const char *mlx5_health_str(unsigned r);
+
 void mlx5_monitor_dump_saved(void);
 
 void mlx5_monitor_set_devs(const mlx5_dev_t *dev0, const mlx5_dev_t *dev1);
@@ -262,6 +275,8 @@ int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores);
 int mlx5_net_set_rss(unsigned ncores);
 /* キュー単位の立ち直り(PLAN_recovery.md の R3)。`qerr` の表示と、試験用に SQ / RQ を ERR にする。 */
 void mlx5_net_recover_stats_dump(void);
+/* HCA を作り直した後(R5)に、その PF の送受信の数え方を戻す(近隣キャッシュは消さない)。 */
+void mlx5_net_hca_reset_state(mlx5_dev_t *dev);
 /* 0 = キュー単位の立ち直り(RQ / RDMA の IO キュー)をしない陰性対照(`qerr recover off`)。既定 1。 */
 extern volatile int g_queue_recover;
 int mlx5_net_inject_err(int pf, int is_sq, unsigned q);

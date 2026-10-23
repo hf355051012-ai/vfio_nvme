@@ -1114,6 +1114,8 @@ volatile net_mt_counter_t g_net_mt_consumed[SMP_MAX_CORES];
 int net_poll_all_and_dispatch(void)
 {
     unsigned core = smp_core_index();
+    /* HCA の作り直し(R5)で全コアを止めている間は、待ちのループの中のワーカもここで止まる。 */
+    if (g_smp_halt_req) smp_halt_point();
     netif_t *prev = g_active_ctx;
     int got_frame = 0;
 

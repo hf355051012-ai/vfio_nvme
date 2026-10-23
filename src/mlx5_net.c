@@ -695,6 +695,7 @@ static int mlx5_net_sq_wait_room(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5
         /* **時刻は 1024 回に 1 回だけ読む。** この環境の timer_now() はシステムコールになることがあり、
          * 毎回読むと待ちの時間の大半がその費用になっていた(perf で約 4 割。SPEC 27.15)。 */
         if ((++spins & 1023u) != 0u) continue;
+        if (dev->hca_dead) return -1;   /* HCA の作り直しを待っている(R5)。待っても空かない */
         if (timeout_ms(start, 1000u)) { // 1秒(eth.cのeth_tx_wait_slot()と同じ)
             TS_HOT(TS_MK(TS_FILE_MLX5_NET, TS_FUNC_mlx5_net_sq_wait_room, 0),
                    ((uint32_t)(st->sq_pc[q] & 0xFFFFu) << 16) | (uint32_t)(st->sq_cc[q] & 0xFFFFu));
@@ -798,6 +799,7 @@ static int mlx5_net_send_frags(void *priv, const eth_frag_t *frags, unsigned fra
         if (r == 1) {
             continue;
         }
+        if (dev->hca_dead) return -1;   /* HCA の作り直しを待っている(R5) */
         if (timeout_ms(start, 1000u)) { // 1秒(eth.cのrp1_send_frags()と同じ)
             TS_HOT(TS_MK(TS_FILE_MLX5_NET, TS_FUNC_mlx5_net_send_frags, 1),
                    ((uint32_t)(st->sq_pc[q] & 0xFFFFu) << 16) | (uint32_t)(st->sq_cc[q] & 0xFFFFu));
@@ -1455,6 +1457,41 @@ int mlx5_net_register_dual(mlx5_dev_t *dev0, mlx5_dev_t *dev1)
     mlx5_monitor_set_devs(dev0, dev1);
     uart_printf("[mlx5net] dual registered: pf0=192.168.101.10 pf1=192.168.101.11 (active=pf0)\n");
     return 0;
+}
+
+/*=================================================================
+ * HCA を作り直した後(R5)、その PF の送受信の数え方を作り直した直後の状態に戻す。
+ * mlx5_netif_setup() の後半と同じだが、**近隣キャッシュとアドレスは消さない**
+ * (TCP の接続を生かしたまま作り直すため)。全コアを止めている間に呼ぶ。
+ *
+ * 引数:
+ *   dev - 作り直した HCA
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+void mlx5_net_hca_reset_state(mlx5_dev_t *dev)
+{
+    mlx5_net_state_t *st = (s_state_pf0.dev == dev) ? &s_state_pf0 :
+                           (s_state_pf1.dev == dev) ? &s_state_pf1 : NULL;
+    if (!st) return;
+    const int pfi = mlx5_net_pf_index(st);
+    for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+        st->rq_cc[q] = 0;
+        st->rq_posted_ctr[q] = MLX5_RQ_NUM_WQES;   /* mlx5_create_rq() がこの値でドアベルを書いた */
+        st->rq_rearm_pending[q] = 0u;
+    }
+    for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+        st->sq_pc[q] = 0;
+        st->sq_cc[q] = 0;
+        st->sq_cq_cc[q] = 0;
+        s_sq_halted[pfi][q] = 0;
+        s_sq_halted_at[pfi][q] = 0;
+        s_recover_attempts[pfi][q] = 0;
+        s_recover_window_start[pfi][q] = timer_now();
+        s_recover_last_cq_cc[pfi][q] = 0;
+    }
+    st->has_last_tx_hw_ts = 0;
+    st->has_last_rx_hw_ts = 0;
 }
 
 /*=================================================================

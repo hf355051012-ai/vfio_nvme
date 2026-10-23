@@ -149,6 +149,9 @@ static void smp_selftest(void)
 
 static mlx5_dev_t s_dev0, s_dev1; /* 大きい構造体なので static */
 static void app_link_stat(const char *a);   /* `linkstat`(R4)*/
+static void app_hca_stat(const char *a);    /* `hcastat`(R5)*/
+static void app_hca_fault(const char *a);   /* `hcafault`(R5)*/
+static int s_mcpromisc_on = 1;               /* `mcpromisc` の最後の設定(HCA を作り直した後に流し直す)*/
 
 /*=================================================================
  * VFIO スロットの PF を掴んで ConnectX を bring-up する。Bus Master を
@@ -7479,6 +7482,13 @@ static void shell_dispatch(char *line, int s0, int s1)
         uart_printf("rdmaacktmo: %u(1 回 %llu us、再送 7 回で約 %llu ms)\n", t,
                     (unsigned long long)((4096ull << t) / 1000ull),
                     (unsigned long long)((4096ull << t) * 8ull / 1000000ull));
+    } else if (strncmp(line, "hcastat", 7) == 0) {
+        /* hcastat [clear]            -- HCA の健康診断と作り直しの数(PLAN_recovery.md の R5)
+         * hcastat recover on|off     -- 作り直しを止めて検出だけにする(陰性対照) */
+        app_hca_stat(line + 7);
+    } else if (strncmp(line, "hcafault", 8) == 0) {
+        /* hcafault <pf0|pf1> flr|inject -- 試験用: 知らないところで FLR されたことにする / 診断に理由を足す */
+        app_hca_fault(line + 8);
     } else if (strncmp(line, "linkstat", 8) == 0) {
         /* linkstat [clear]           -- リンクの上下の数と、上がったときの知らせ直し(PLAN_recovery.md の R4)
          * linkstat relearn on|off    -- 上がったときの知らせ直しを止める(陰性対照)
@@ -8374,6 +8384,7 @@ static void shell_dispatch(char *line, int s0, int s1)
         else ip_roce_dup_show(strstr(line + 7, "clear") != NULL);
     } else if (strncmp(line, "mcpromisc", 9) == 0) {
         int on = strstr(line + 9, "off") == NULL;
+        s_mcpromisc_on = on;
         uart_printf("mcpromisc: %s(%s)\n", on ? "on" : "off",
                     mlx5_net_set_allmulti(on) == 0 ? "ok" : "失敗");
     } else if (strncmp(line, "fragstat", 8) == 0) {
@@ -8976,6 +8987,186 @@ static void fatal_signal(int sig)
 }
 
 /*=================================================================
+ * **HCA 全体の作り直し**(PLAN_recovery.md の R5 = L2)。core0 の監視ジョブが 100 ms ごとに
+ * mlx5_health_poll() で健康診断し、致命的なら PF ごとに作り直す:
+ *
+ *  1. その PF を「死んだ」とし(コマンドを出さない、送信の空き待ちをすぐ抜ける)、
+ *     全ワーカを止める(smp_halt_workers()。上限 3 秒。超えたら諦める = L3)
+ *  2. その PF の上の RDMA の常駐ターゲットを、装置に触らずに畳む
+ *  3. FLR(VFIO_DEVICE_RESET)-> bus master -> mlx5_hca_bringup()(世代 +1。DMA 領域は使い回す)
+ *  4. 設定を流し直す(RSS の本数、promisc_mc)、送受信の数え方を戻す。**近隣キャッシュと
+ *     TCP の接続は残す**(飛んでいたフレームは TCP の再送が埋める)
+ *  5. ワーカを動かし直し、RDMA の常駐ターゲットを立て直す
+ *
+ * 同じ PF で 60 秒に 3 回を超えたら諦める(壊れた装置で回り続けない)。
+ * `hcarecover off` で検出だけにする(比べるため)。
+ * ===============================================================*/
+#define APP_HCA_POLL_MS      100u
+#define APP_HCA_MAX_IN_WIN   3u
+#define APP_HCA_WIN_MS       60000u
+typedef struct {
+    unsigned reason_last;
+    uint32_t detected, recovered, failed, gave_up, stalls;
+    uint64_t last_ms;          /* 直近の作り直しにかかった時間 */
+    uint64_t last_halt_ms;     /* そのうち全コアを止めるまで */
+    uint64_t win_start;
+    uint32_t win_count;
+    int      stalled;
+    unsigned inject;           /* hcafault で注入した理由 */
+} app_hca_t;
+static app_hca_t s_hca[2];
+static volatile int s_hca_recover = 1;
+
+
+static void app_hca_recover(unsigned pf, unsigned reason)
+{
+    app_hca_t *H = &s_hca[pf];
+    mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+    const char *label = pf ? "PF1" : "PF0";
+    const uint64_t t0 = timer_now();
+    if (H->win_start == 0 || timeout_ms(H->win_start, APP_HCA_WIN_MS)) { H->win_start = t0; H->win_count = 0; }
+    if (++H->win_count > APP_HCA_MAX_IN_WIN) {
+        if (H->win_count == APP_HCA_MAX_IN_WIN + 1u) {
+            H->gave_up++;
+            uart_printf("[hca] %s: %u 秒に %u 回を超えた -- 作り直しを諦める(プロセスの起動し直しが要る)\n",
+                        label, APP_HCA_WIN_MS / 1000u, APP_HCA_MAX_IN_WIN);
+        }
+        return;
+    }
+    uart_printf("[hca] %s: 作り直す(理由: %s)\n", label, mlx5_health_str(reason));
+    dev->hca_dead = 1;
+
+    /* 1. 全コアを止める */
+    const unsigned left = smp_halt_workers(3000u);
+    H->last_halt_ms = (timer_now() - t0) / 1000000u;
+    if (left) {
+        H->failed++;
+        uart_printf("[hca] %s: %u 本のワーカが止まらない -- 作り直さない(プロセスの起動し直しが要る)\n", label, left);
+        smp_resume_workers();
+        return;
+    }
+
+    /* 2. RDMA の常駐ターゲットを装置に触らずに畳む */
+    const unsigned rdma = nvmet_rdma_hca_lost(dev);
+
+    /* 3. FLR -> bring-up */
+    const int slot = s_slot[pf];
+    const int frc = vfio_device_reset(slot);
+    vfio_enable_bus_master(slot);
+    const uint64_t   bar0 = dev->bar0_base;
+    const uint8_t    pfi  = dev->pf_index;
+    const uint32_t   gen  = dev->bringup_generation;
+    memset(dev, 0, sizeof(*dev));
+    dev->bar0_base = bar0;
+    dev->pf_index = pfi;
+    dev->bringup_generation = gen;
+    int rc = mlx5_hca_bringup(dev, label, 0);
+
+    /* 4. 設定を流し直す */
+    if (rc == 0) {
+        if (g_net_mt_cores > 1u && mlx5_set_rss_enable(dev, g_net_mt_cores) != 0) rc = -1;
+        if (!s_mcpromisc_on) (void)mlx5_net_set_allmulti(0);
+        mlx5_net_hca_reset_state(dev);
+    }
+
+    /* 5. 動かし直す */
+    smp_resume_workers();
+    const uint64_t ms = (timer_now() - t0) / 1000000u;
+    H->last_ms = ms;
+    if (rc != 0) {
+        H->failed++;
+        uart_printf("[hca] %s: 作り直しに失敗(FLR=%d、bring-up=%d、%llu ms)\n", label, frc, rc, (unsigned long long)ms);
+        return;
+    }
+    H->recovered++;
+    const unsigned rs = rdma ? nvmet_rdma_hca_restart(dev) : 0u;
+    uart_printf("[hca] %s: 作り直した(%llu ms、うち全コアを止めるまで %llu ms、世代 %u、FLR=%d、RDMA の常駐ターゲット %u 組を立て直した)\n",
+                label, (unsigned long long)ms, (unsigned long long)H->last_halt_ms,
+                dev->bringup_generation, frc, rs);
+}
+
+static void app_hca_watch(void)
+{
+    for (unsigned pf = 0; pf < 2u; pf++) {
+        mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+        app_hca_t *H = &s_hca[pf];
+        if (s_slot[pf] < 0) continue;
+        int stall = 0;
+        unsigned r = mlx5_health_poll(dev, &stall) | H->inject;
+        H->inject = 0;
+        if (stall != H->stalled) {
+            H->stalled = stall;
+            if (stall) {
+                H->stalls++;
+                uart_printf("[hca] PF%u: health_counter が 3 秒増えていない(記録だけ)\n", pf);
+            }
+        }
+        if (!r) continue;
+        H->detected++;
+        H->reason_last = r;
+        if (!s_hca_recover) {
+            if (!dev->hca_dead) uart_printf("[hca] PF%u: 致命的(%s)-- hcarecover off なので作り直さない\n",
+                                            pf, mlx5_health_str(r));
+            dev->hca_dead = 1;
+            continue;
+        }
+        app_hca_recover(pf, r);
+    }
+}
+
+static void app_hca_stat(const char *a)
+{
+    while (*a == ' ') a++;
+    if (strncmp(a, "recover", 7) == 0) {
+        a += 7;
+        while (*a == ' ') a++;
+        if (strncmp(a, "on", 2) == 0) s_hca_recover = 1;
+        else if (strncmp(a, "off", 3) == 0) s_hca_recover = 0;
+        uart_printf("hcastat: 作り直し = %s\n", s_hca_recover ? "on" : "off(検出だけ)");
+        return;
+    }
+    const int clear = strncmp(a, "clear", 5) == 0;
+    uart_printf("hcastat: 作り直し = %s(%u 秒に %u 回まで)\n", s_hca_recover ? "on" : "off(検出だけ)",
+                APP_HCA_WIN_MS / 1000u, APP_HCA_MAX_IN_WIN);
+    for (unsigned pf = 0; pf < 2u; pf++) {
+        app_hca_t *H = &s_hca[pf];
+        mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+        int stall = 0;
+        const unsigned now = (s_slot[pf] >= 0) ? mlx5_health_poll(dev, &stall) : 0u;
+        uart_printf("  PF%u: 世代 %u %s 検出 %u / 作り直し 成功 %u・失敗 %u・諦め %u、直近 %llu ms(止めるまで %llu ms)"
+                    "、直近の理由 %s、health_counter の停止 %u 回、いまの診断 %s\n",
+                    pf, dev->bringup_generation, dev->hca_dead ? "死" : "生", H->detected, H->recovered,
+                    H->failed, H->gave_up, (unsigned long long)H->last_ms, (unsigned long long)H->last_halt_ms,
+                    mlx5_health_str(H->reason_last), H->stalls, now ? mlx5_health_str(now) : "正常");
+        if (clear) {
+            H->detected = H->recovered = H->failed = H->gave_up = H->stalls = 0;
+            H->win_start = 0; H->win_count = 0; H->reason_last = 0;
+        }
+    }
+}
+
+/* hcafault <pf0|pf1> flr|inject -- 試験用。flr = 自分の知らないところで FLR されたことにする
+ * (VFIO_DEVICE_RESET だけを行い、作り直しは監視に気付かせる)。inject = 診断に理由を足す。 */
+static void app_hca_fault(const char *a)
+{
+    while (*a == ' ') a++;
+    unsigned pf = 1;
+    if (strncmp(a, "pf0", 3) == 0) { pf = 0; a += 3; }
+    else if (strncmp(a, "pf1", 3) == 0) { pf = 1; a += 3; }
+    while (*a == ' ') a++;
+    if (strncmp(a, "flr", 3) == 0) {
+        const int rc = vfio_device_reset(s_slot[pf]);
+        vfio_enable_bus_master(s_slot[pf]);
+        uart_printf("hcafault: PF%u を FLR した(rc=%d)。監視が気付くのを待つ\n", pf, rc);
+    } else if (strncmp(a, "inject", 6) == 0) {
+        s_hca[pf].inject = MLX5_HEALTH_INJECT;
+        uart_printf("hcafault: PF%u の診断に「試験」を足した\n", pf);
+    } else {
+        uart_printf("hcafault <pf0|pf1> flr|inject\n");
+    }
+}
+
+/*=================================================================
  * **リンクの上下**(PLAN_recovery.md の R4)。core0 の監視ジョブが EQ の
  * PORT_CHANGE(R2 の mlx5_eq_link_state() の通番)を見て、保険として 1 秒ごとに
  * PAOS の oper_status も読む。
@@ -9123,12 +9314,16 @@ static void app_link_stat(const char *a)
 #define APP_EQ_POLL_MS 10u
 static job_result_t app_eq_job_step(job_t *self)
 {
-    static uint64_t s_last;
+    static uint64_t s_last, s_last_hca;
     const uint64_t now = timer_now();
+    if (s_last_hca == 0 || now - s_last_hca >= (uint64_t)APP_HCA_POLL_MS * 1000000u) {
+        s_last_hca = now;
+        app_hca_watch();   /* R5: 致命的ならここで作り直す(全コアを止めて FLR から)*/
+    }
     if (s_last == 0 || now - s_last >= (uint64_t)APP_EQ_POLL_MS * 1000000u) {
         s_last = now;
-        (void)mlx5_eq_poll(&s_dev0);
-        (void)mlx5_eq_poll(&s_dev1);
+        if (!s_dev0.hca_dead) (void)mlx5_eq_poll(&s_dev0);
+        if (!s_dev1.hca_dead) (void)mlx5_eq_poll(&s_dev1);
         app_link_watch(now);
     }
     job_park(self, NULL, NULL);

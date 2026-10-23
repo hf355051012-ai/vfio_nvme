@@ -24,7 +24,7 @@ volatile uint64_t g_core3_heartbeat = 0;
 volatile int      g_core3_alive     = 0;
 
 /* 終了のときにワーカを止める旗(smp_halt_workers())と、止まったことの返事。 */
-static volatile int s_halt_req = 0;
+volatile int g_smp_halt_req = 0;
 static volatile int s_halt_ack[SMP_MAX_CORES];
 
 /* 性能分析用のコア別注入遅延(smp.h 参照)。 */
@@ -114,7 +114,7 @@ static void *worker_main(void *argp)
     int sleeping = 0;
     for (;;) {
         /* 終了の手順が装置を止める前に、このコアが装置に触らない状態へ入る(1 周に 1 回だけ読む)。 */
-        if (s_halt_req) {
+        if (g_smp_halt_req) {
             s_halt_ack[a->core_index] = 1;
             usleep(1000);
             continue;
@@ -210,7 +210,7 @@ int smp_boot_core(unsigned core)
  * ===============================================================*/
 unsigned smp_halt_workers(unsigned limit_ms)
 {
-    s_halt_req = 1;
+    g_smp_halt_req = 1;
     uint64_t start = timer_now();
     for (;;) {
         unsigned left = 0;
@@ -223,6 +223,21 @@ unsigned smp_halt_workers(unsigned limit_ms)
         if (left == 0u || timeout_ms(start, limit_ms)) return left;
         usleep(100);
     }
+}
+
+/*=================================================================
+ * smp_halt_workers() で止めたワーカを動かし直す(PLAN_recovery.md の R5)。HCA を作り直す
+ * 間だけ全コアを止め、作り直したら再開する。止まっている間のワーカは 1 ms ごとに旗を
+ * 見ているので、再開は 1 ms 以内。
+ *
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+void smp_resume_workers(void)
+{
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) s_halt_ack[c] = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    g_smp_halt_req = 0;
 }
 
 /*=================================================================
@@ -288,4 +303,24 @@ int smp_boot_core2(void)
 int smp_boot_core3(void)
 {
     return smp_boot_core(3u);
+}
+
+/*=================================================================
+ * 待ちのループの中で止まる点(R5)。ワーカがジョブの中で受信を回しながら待っている
+ * (死んだ装置への送信の窓待ちなど)と、worker_main() の止まる点まで戻ってこないので、
+ * 受信の入口(net_poll_all_and_dispatch())でも止まる。装置の操作の途中ではない点なので、
+ * ここで止まっても作り直しと食い違わない。core0(作り直す側)では何もしない。
+ * 呼ぶ側は g_smp_halt_req を見てから呼ぶ(普段は旗を 1 回読むだけ)。
+ *
+ * コール元:
+ *   net_poll_all_and_dispatch()
+ * ===============================================================*/
+void smp_halt_point(void)
+{
+    const unsigned c = smp_core_index();
+    if (c == 0u || c >= SMP_MAX_CORES) return;
+    while (g_smp_halt_req) {
+        s_halt_ack[c] = 1;
+        usleep(1000);
+    }
 }

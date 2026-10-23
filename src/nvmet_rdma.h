@@ -246,6 +246,9 @@ job_result_t nvmet_rdma_job_step(job_t *self);
 /* 終了の手順用: 確立している全キューへ CM の DREQ を送る(IO キュー -> admin の順)。
  * **ワーカを止めた後に呼ぶ**(GSI をこのスレッドが直接回す)。送った本数を返す。 */
 unsigned nvmet_rdma_shutdown(void);
+/* HCA の作り直し(R5): 装置に触らずに常駐ターゲットを畳む / 作り直した後に立て直す。 */
+unsigned nvmet_rdma_hca_lost(mlx5_dev_t *dev);
+unsigned nvmet_rdma_hca_restart(mlx5_dev_t *dev);
 
 /* IO キューの RC QP のエラーで枠を作り直した回数(PLAN_recovery.md の R3、`qerr`)。 */
 extern volatile uint32_t g_nvmetr_qp_fatal_count;

@@ -34,6 +34,8 @@ typedef struct {
     const char       *self_label;
     uint8_t           peer_mac[6];
     nvmet_rdma_ctx_t *admin_ctx_for_io;
+    unsigned          acore;        /* admin のジョブのコア(R5 の立て直しで同じコアに戻す)*/
+    int               keep_disk;    /* 次の起動で RAM ディスクを消さない(R5 の立て直し)*/
 } nvmetr_inst_t;
 static nvmetr_inst_t s_nr_inst[NVMETR_INSTANCES];
 static __thread nvmetr_inst_t *s_nr = &s_nr_inst[0];
@@ -1460,8 +1462,13 @@ job_result_t nvmet_rdma_job_step(job_t *self)
             nvmet_auth_reset(&ctx->ctrl->auth);
             nvmetr_build_id_ctrl(ctx);
             nvmetr_build_id_ns(ctx);
-            nvmetr_zero_v64(ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
-            dcache_clean_range((const void *)(uintptr_t)ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
+            /* **HCA を作り直して立て直すときは消さない**(R5。消すとホストから見て書いたデータが
+             * 黙って 0 に戻る。fio の照合で 57 ブロックが 0 で読めて分かった)。 */
+            if (!s_nr->keep_disk) {
+                nvmetr_zero_v64(ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
+                dcache_clean_range((const void *)(uintptr_t)ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
+            }
+            s_nr->keep_disk = 0;
         }
 
         job_t *cmjob = job_spawn(rdma_cm_job_step, &ctx->cm, "nvmet-rdma-cm");
@@ -2217,6 +2224,7 @@ void nvmet_rdma_run_standalone(mlx5_dev_t *dev, const char *self_label, const ui
     /* admin は呼ぶ側が決めたコア(その PF の受信を受け持つコア。pf1 は core1、2 ポートの pf0 は
      * core2、`twoport on 1core` なら pf0 も core1)で回す。 */
     if (acore < 1u || acore > 2u) acore = 1u;
+    s_nr->acore = acore;
     if ((acore == 1u ? smp_boot_core1() : smp_boot_core2()) == 0) job_pin_to_core(job, acore);
     else uart_printf("[!] nvmet-rdma: core%u起動に失敗、core0のまま動作します\n", acore);
 
@@ -2270,4 +2278,92 @@ unsigned nvmet_rdma_shutdown(void)
         }
     }
     return sent;
+}
+
+/*=================================================================
+ * HCA を作り直す前に(PLAN_recovery.md の R5)、その装置で動いている常駐ターゲットを
+ * **装置に触らずに**畳む。FLR の後は QP も CQ も FW には残っていないので、壊すコマンドを
+ * 出してはいけない(番号が作り直した後の別の物を指すことがある)。QP の記録を消してから
+ * ジョブを止める(止まるときの mlx5_qp_destroy() が何もしないように)。
+ * 全コアを止めている間に呼ぶ。相手(ホスト)は RC の再送が尽きて自分で繋ぎ直す。
+ *
+ * 引数:
+ *   dev - 作り直す HCA
+ * 戻り値:
+ *   畳んだ組の数(nvmet_rdma_hca_restart() で立て直す)
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+typedef struct {
+    int         pending;
+    const char *self_label;
+    uint8_t     peer_mac[6];
+    unsigned    acore;
+} nvmetr_restart_t;
+static nvmetr_restart_t s_nr_restart[NVMETR_INSTANCES];
+
+static void nvmetr_forget_cm(rdma_cm_ctx_t *cm)
+{
+    memset(&cm->rc_qp, 0, sizeof(cm->rc_qp));
+    memset(&cm->gsi_qp_storage, 0, sizeof(cm->gsi_qp_storage));
+    cm->established = 0;
+}
+
+unsigned nvmet_rdma_hca_lost(mlx5_dev_t *dev)
+{
+    unsigned n = 0;
+    for (unsigned k = 0; k < NVMETR_INSTANCES; k++) {
+        nvmetr_inst_t *in = &s_nr_inst[k];
+        if (!in->resident || in->ctx.cm.dev != dev) continue;
+        s_nr_restart[k].pending    = 1;
+        s_nr_restart[k].self_label = in->self_label;
+        memcpy(s_nr_restart[k].peer_mac, in->peer_mac, 6);
+        s_nr_restart[k].acore = in->acore;
+        for (unsigned q = 0; q < NVMET_RDMA_IO_QUEUES; q++) {
+            nvmetr_forget_cm(&in->io_ctx[q].cm);
+            in->io_ctx[q].stop_requested = 1;
+            job_cancel_by_ctx(&in->io_ctx[q].cm);
+        }
+        nvmetr_forget_cm(&in->ctx.cm);
+        in->ctx.stop_requested = 1;
+        job_cancel_by_ctx(&in->ctx.cm);
+        in->resident   = 0;
+        in->io_spawned = 0;
+        n++;
+    }
+    return n;
+}
+
+/*=================================================================
+ * nvmet_rdma_hca_lost() で畳んだ常駐ターゲットを、作り直した HCA で立て直す(R5)。
+ * ワーカを動かし直した後に呼ぶ(止めたジョブが終わるのを待つため)。
+ *
+ * 引数:
+ *   dev - 作り直した HCA
+ * 戻り値:
+ *   立て直した組の数
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+unsigned nvmet_rdma_hca_restart(mlx5_dev_t *dev)
+{
+    unsigned n = 0;
+    for (unsigned k = 0; k < NVMETR_INSTANCES; k++) {
+        if (!s_nr_restart[k].pending) continue;
+        nvmetr_inst_t *in = &s_nr_inst[k];
+        /* 止めたジョブが終わるまで待つ(同じ ctx を 2 つのジョブが触らないように)。 */
+        uint64_t t0 = timer_now();
+        for (;;) {
+            unsigned left = job_count_by_ctx(&in->ctx);
+            for (unsigned q = 0; q < NVMET_RDMA_IO_QUEUES; q++) left += job_count_by_ctx(&in->io_ctx[q]);
+            if (left == 0u || timeout_ms(t0, 2000u)) break;
+            job_scheduler_tick();
+        }
+        s_nr_restart[k].pending = 0;
+        in->keep_disk = 1;
+        nvmet_rdma_run_standalone(dev, s_nr_restart[k].self_label, s_nr_restart[k].peer_mac, k,
+                                  s_nr_restart[k].acore);
+        n++;
+    }
+    return n;
 }
