@@ -30,6 +30,8 @@ int smp_boot_core3(void);
 int smp_boot_core(unsigned core);
 /* core1..coreN をまとめて起こす(N=0/1 なら core1 だけ)。0=全部成功。 */
 int smp_boot_cores_upto(unsigned n);
+/* 終了の手順用: 全ワーカを止めて待つ。戻り値は止まらなかったワーカの数。 */
+unsigned smp_halt_workers(unsigned limit_ms);
 
 #if defined(__x86_64__)
 /* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**

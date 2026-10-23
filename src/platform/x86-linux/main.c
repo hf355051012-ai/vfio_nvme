@@ -38,6 +38,10 @@
 #include <stdlib.h>   /* atoi/strtoul/exit */
 #include <termios.h>  /* raw モード(履歴/矢印キーのため canonical/echo を無効化) */
 #include <stdio.h>    /* setvbuf(raw モードで1文字ずつ即時エコーするため無バッファ化) */
+#include <signal.h>   /* 終了の手順(SIGINT/SIGTERM/SIGHUP と致命的なシグナル) */
+#include <poll.h>
+#include <pthread.h>
+#include <sys/signalfd.h>
 #include "timestamp.h" /* ts コマンド(ts_log ダンプ) */
 #include "tcp.h"       /* ackthresh コマンド(g_tcp_ack_threshold) */
 #include "ipsec.h"     /* ipsec コマンド */
@@ -166,6 +170,17 @@ static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *l
         uart_printf("[main] %s: vfio_init 失敗 -- vfio-pci バインド / IOMMU を確認\n", label);
         return -1;
     }
+    /* **前のプロセスが残した状態を前提にして始める。** vfio-pci も open のときに FLR を
+     * 試みるが、失敗しても何も言わないので、ここで明示的に行い結果を残す。
+     * VFIO_NVME_NOFLR=1 で飛ばす(陰性対照)。 */
+    /* VFIO_NVME_EQMASK=<16 進>: EQ で購読するイベントを絞る(0 = 何も購読しない。R2 の陰性対照)。 */
+    const char *eqmask = getenv("VFIO_NVME_EQMASK");
+    if (eqmask != NULL && *eqmask) g_mlx5_eq_mask_and = strtoull(eqmask, NULL, 16);
+    /* VFIO_NVME_EQPAGES=0: ページ要求に答えない(試験用。FW が出し直し続けるので EQ の一周を確かめられる)。 */
+    const char *eqpages = getenv("VFIO_NVME_EQPAGES");
+    if (eqpages != NULL && strcmp(eqpages, "0") == 0) g_mlx5_eq_answer_pages = 0;
+    const char *noflr = getenv("VFIO_NVME_NOFLR");
+    if (!(noflr != NULL && strcmp(noflr, "1") == 0)) (void)vfio_device_reset(slot);
     vfio_enable_bus_master(slot);
     uint32_t id = vfio_cfg_read32(slot, 0x00);
     uart_printf("[main] %s Vendor=0x%04X Device=0x%04X\n", label, id & 0xffffu, (id >> 16) & 0xffffu);
@@ -226,6 +241,14 @@ static uint32_t x86_cfg_rd(void *ctx, uint32_t off)
 /* コマンドを対話的に受け付け、アイドル時に job_scheduler_tick() を回す。     */
 /* これで monitor は再初期化なしで即実行でき、nvmet ターゲットも常駐する。    */
 /* ====================================================================== */
+
+/* 終了の手順(PLAN_recovery.md の R1)。定義は run_dual_pf() の近く。 */
+static void app_shutdown(const char *reason, int code);
+/* 監視スレッド(シグナル / REQ / ERR 割り込み)が立てる旗。0 以外なら終了を求められている。 */
+static volatile int s_app_stop_req;
+static const char *volatile s_app_stop_reason;
+/* シェルがコマンドを実行中か(SIGINT を「コマンドの中断」と「終了」に分けるため)。 */
+static volatile int s_shell_busy;
 
 static int     s_shell_nvmet_started = 0;
 static int     s_shell_tcp_connected = 0;
@@ -1598,6 +1621,7 @@ static void shell_fragrecv(char *args)
     for (uint64_t t0 = timer_now(); !timeout_ms(t0, secs * 1000u); ) {
         net_poll_all_and_dispatch();
         job_scheduler_tick();
+        if (uart_check_ctrl_c()) { uart_printf("fragrecv: 中断\n"); break; }
     }
     uint32_t c1 = 0, d1 = 0, t1c = 0, a1 = 0;
     ipfrag_stats(&c1, &d1, &t1c, &a1);
@@ -7442,6 +7466,16 @@ static void shell_dispatch(char *line, int s0, int s1)
          * 鍵は Linux の `nvme gen-tls-key` で作ったもの(--hmac=2 なら SHA-384 =
          * TLS_AES_256_GCM_SHA384)。cnsa = SHA-384 の PSK + ML-KEM-1024 だけを受ける(CNSA 2.0)。 */
         nvmet_tls_shell(line + 8);
+    } else if (strncmp(line, "eqstat", 6) == 0) {
+        /* eqstat [clear] -- EQ で受けた非同期イベント(リンクの上下・ページ要求・QP / CQ のエラー・温度)
+         * の数と直近 16 件。PLAN_recovery.md の R2 */
+        const char *a = line + 6;
+        while (*a == ' ') a++;
+        const int clear = strncmp(a, "clear", 5) == 0;
+        mlx5_eq_poll(&s_dev0);
+        mlx5_eq_poll(&s_dev1);
+        mlx5_eq_stat_dump(&s_dev0, "PF0", clear);
+        mlx5_eq_stat_dump(&s_dev1, "PF1", clear);
     } else if (strncmp(line, "nicstat", 7) == 0) {
         /* nicstat [clear] -- PAUSE・NIC の捨て・受信キューの WQE 切れ・送信キューの空き待ち・TCP の再送
          * (前回の clear からの差分)。性能が落ちたときに「線が止められていたか / どこで捨てたか」を見る */
@@ -8507,10 +8541,7 @@ static void shell_dispatch(char *line, int s0, int s1)
                     "  nvmet [port] | jobs | help | quit    (↑↓で履歴呼び出し)\n"
                     "  例: bench 8,64,256 rw 8 / tcpbench 64,256 w digest / ts core 1 num 40\n");
     } else if (strncmp(line, "quit", 4) == 0 || strncmp(line, "exit", 4) == 0) {
-        nvme_rdma_shutdown();   /* 相手に接続を残さない(CM の DREQ)*/
-        iscsi_iser_close();     /* 同上(iSER のイニシエータ)*/
-        uart_printf("bye\n");
-        exit(0);
+        app_shutdown("quit", 0);
     } else {
         uart_printf("unknown: %s  (help でコマンド一覧)\n", line);
     }
@@ -8693,15 +8724,30 @@ static void run_shell(int s0, int s1)
 
     shell_editor_t ed = {0};
     ed.hist_idx = s_hist_count;
+    const int in_tty = isatty(0);
     for (;;) {
         unsigned char ch;
-        while (read(0, &ch, 1) == 1) {
+        ssize_t n;
+        while ((n = read(0, &ch, 1)) == 1) {
             if (shell_editor_byte(&ed, ch)) {
-                if (ed.len > 0) { shell_hist_push(ed.line); shell_dispatch(ed.line, s0, s1); }
+                if (ed.len > 0) {
+                    shell_hist_push(ed.line);
+                    s_shell_busy = 1;
+                    shell_dispatch(ed.line, s0, s1);
+                    s_shell_busy = 0;
+                }
                 ed.len = 0; ed.line[0] = 0; ed.browsing = 0; ed.hist_idx = s_hist_count;
                 uart_printf("> ");
             }
+            if (s_app_stop_req) break;
         }
+        /* **標準入力が閉じたら終える**(パイプ / FIFO の書き手が居なくなった)。端末の raw モード
+         * (VMIN=0)は「入力が無い」でも 0 を返すので、端末のときは EOF とみなさない。 */
+        if (n == 0 && !in_tty && !s_app_stop_req) {
+            s_app_stop_reason = "標準入力が閉じた";
+            s_app_stop_req = 1;
+        }
+        if (s_app_stop_req) app_shutdown(s_app_stop_reason ? s_app_stop_reason : "?", 0);
         /* アイドル: 常駐ジョブ(nvmet ターゲット等)と受信ポーリングを回す。 */
         job_scheduler_tick();
         net_poll_all_and_dispatch();
@@ -8766,6 +8812,204 @@ void hal_bar0_unmap_wc(const mlx5_dev_t *dev, void *p, uint64_t len)
                     (uint64_t)((uintptr_t)p - (uintptr_t)dev->bar0_base), len, 0);
 }
 
+/* ====================================================================== */
+/* 終了の手順・シグナル・REQ / ERR 割り込み(PLAN_recovery.md の R1)      */
+/* ====================================================================== */
+
+/* 監視スレッドが受けるシグナル。main() の最初に全スレッドで止め(以後に作るスレッドも
+ * 受け継ぐ)、監視スレッドだけが signalfd で読む。 */
+static sigset_t s_watch_sigs;
+static int s_req_fd[2] = { -1, -1 };
+static int s_err_fd[2] = { -1, -1 };
+static volatile uint32_t s_err_irq_count[2];
+
+/*=================================================================
+ * 終了を求める(監視スレッドから呼ぶ)。実行中のコマンドがあれば止めさせ、
+ * シェルのループが app_shutdown() を呼ぶ。
+ * ===============================================================*/
+static void app_request_stop(const char *reason)
+{
+    if (!s_app_stop_req) s_app_stop_reason = reason;
+    s_app_stop_req = 1;
+    g_uart_abort = 1;
+}
+
+/*=================================================================
+ * 監視スレッド。SIGINT / SIGTERM / SIGHUP と、各 PF の REQ / ERR 割り込みの eventfd を
+ * poll で待つ。**装置にもネットワークの状態にも触らず、旗を立てるだけ。**
+ *
+ *   SIGTERM / SIGHUP       -> 終了
+ *   SIGINT                 -> コマンドの実行中ならそのコマンドを止める。待ち受け中か、
+ *                             2 秒以内に 2 度目なら終了
+ *   REQ(unbind の要求)   -> 終了(vfio-pci は装置が放されるまで unbind を止めている)
+ *   ERR(AER)            -> 記録するだけ(立ち直りは R5)
+ * コール元:
+ *   app_watch_start() から pthread_create
+ * ===============================================================*/
+static void *app_watch_main(void *arg)
+{
+    (void)arg;
+    const int sfd = signalfd(-1, &s_watch_sigs, SFD_CLOEXEC);
+    uint64_t last_int = 0;
+    for (;;) {
+        struct pollfd pf[5];
+        int n = 0;
+        if (sfd >= 0) { pf[n].fd = sfd; pf[n].events = POLLIN; n++; }
+        for (int i = 0; i < 2; i++) {
+            if (s_req_fd[i] >= 0) { pf[n].fd = s_req_fd[i]; pf[n].events = POLLIN; n++; }
+            if (s_err_fd[i] >= 0) { pf[n].fd = s_err_fd[i]; pf[n].events = POLLIN; n++; }
+        }
+        /* 終了を求めている間は、実行中のコマンドが中断の旗を飲み込んでも何度でも立て直す。 */
+        if (poll(pf, (nfds_t)n, s_app_stop_req ? 100 : -1) <= 0) {
+            if (s_app_stop_req && s_shell_busy) g_uart_abort = 1;
+            continue;
+        }
+        if (sfd >= 0 && (pf[0].revents & POLLIN)) {
+            struct signalfd_siginfo si;
+            if (read(sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                if (si.ssi_signo == SIGINT) {
+                    const uint64_t now = timer_now();
+                    const int again = last_int != 0 && now - last_int < 2000000000ull;
+                    last_int = now;
+                    if (s_shell_busy && !again) {
+                        uart_printf("\n[シグナル] SIGINT: 実行中のコマンドを止める(2 秒以内にもう一度で終了)\n");
+                        g_uart_abort = 1;
+                    } else {
+                        app_request_stop("SIGINT");
+                    }
+                } else {
+                    app_request_stop(si.ssi_signo == SIGTERM ? "SIGTERM" : "SIGHUP");
+                }
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            uint64_t v;
+            if (s_req_fd[i] >= 0 && read(s_req_fd[i], &v, sizeof(v)) == (ssize_t)sizeof(v)) {
+                uart_printf("\n[vfio] PF%d: カーネルが装置の返却を求めている(unbind)。終了する\n", i);
+                app_request_stop("unbind の要求(REQ 割り込み)");
+            }
+            if (s_err_fd[i] >= 0 && read(s_err_fd[i], &v, sizeof(v)) == (ssize_t)sizeof(v)) {
+                s_err_irq_count[i] += (uint32_t)v;
+                uart_printf("\n[vfio] PF%d: PCIe のエラー(ERR 割り込み = AER)を受けた(累計 %u 回)\n",
+                            i, (unsigned)s_err_irq_count[i]);
+            }
+        }
+    }
+    return NULL;
+}
+
+/*=================================================================
+ * **致命的なシグナル**(SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT)。
+ * 片付けはできないが、NIC の DMA だけは止めてから既定の動作(コアダンプ)で死ぬ。
+ * 止めないと、プロセスが死んで IOMMU のマップが外れた後も NIC が書きに行く。
+ * async-signal-safe な関数だけを使う。
+ * ===============================================================*/
+static void fatal_signal(int sig)
+{
+    static const char msg[] = "\n[シグナル] 致命的なシグナル。NIC の DMA を止めて終わる\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    vfio_emergency_stop_dma();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/*=================================================================
+ * **core0 の監視ジョブ**(PLAN_recovery.md の R2)。10 ms ごとに両 PF の EQ を読む。
+ * 普段は眠っていて、スケジューラの様子見(JOB_IDLE_TICK_DIVISOR 回に 1 回)で起きたときに
+ * 時刻だけ見る。ほかのコアの tick には何も足さない(core0 に pin してあるので、
+ * ほかのコアのスケジューラはロックの前に飛ばす)。
+ * ===============================================================*/
+#define APP_EQ_POLL_MS 10u
+static job_result_t app_eq_job_step(job_t *self)
+{
+    static uint64_t s_last;
+    const uint64_t now = timer_now();
+    if (s_last == 0 || now - s_last >= (uint64_t)APP_EQ_POLL_MS * 1000000u) {
+        s_last = now;
+        (void)mlx5_eq_poll(&s_dev0);
+        (void)mlx5_eq_poll(&s_dev1);
+    }
+    job_park(self, NULL, NULL);
+    return JOB_WAITING;
+}
+
+static void app_eq_job_start(void)
+{
+    job_t *j = job_spawn(app_eq_job_step, NULL, "eq-poll");
+    if (j == NULL) {
+        uart_printf("[main] !! EQ の監視ジョブを作れない(EQ は eqstat でだけ読む)\n");
+        return;
+    }
+    job_pin_to_core(j, 0u);
+}
+
+/*=================================================================
+ * REQ / ERR 割り込みを登録し、監視スレッドと致命的なシグナルのハンドラを用意する。
+ * bring-up の後に 1 回だけ呼ぶ。
+ * コール元:
+ *   run_dual_pf()
+ * ===============================================================*/
+static void app_watch_start(void)
+{
+    for (int i = 0; i < 2; i++) {
+        s_req_fd[i] = vfio_req_eventfd(s_slot[i]);
+        s_err_fd[i] = vfio_err_eventfd(s_slot[i]);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, app_watch_main, NULL) == 0) pthread_detach(th);
+    const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    for (unsigned i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = fatal_signal;
+        sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(fatal[i], &sa, NULL);
+    }
+    uart_printf("[main] 終了の監視: SIGINT/SIGTERM/SIGHUP、REQ 割り込み(PF0 %s / PF1 %s)、ERR 割り込み(PF0 %s / PF1 %s)\n",
+                s_req_fd[0] >= 0 ? "有" : "無", s_req_fd[1] >= 0 ? "有" : "無",
+                s_err_fd[0] >= 0 ? "有" : "無", s_err_fd[1] >= 0 ? "有" : "無");
+}
+
+/*=================================================================
+ * **終了の手順。** 戻らない。順序は Linux の mlx5_core の remove と同じ考え方で、
+ *   1. 相手に切断を知らせる(RDMA のイニシエータと iSER のイニシエータの DREQ)
+ *   2. ワーカを止める(以後、装置に触るのはこのスレッドだけ)
+ *   3. RDMA ターゲットの相手にも DREQ を送る
+ *   4. FW を止める(TEARDOWN_HCA。この後は FW にコマンドを出さない)。Bus Master を落とす
+ *   5. 装置 / グループ / コンテナを閉じる(IOMMU のマップが外れる。vfio-pci が FLR を試みる)
+ * どれかが失敗しても先へ進む(装置の fd を閉じれば vfio-pci が FLR を試みる)。
+ *
+ * 引数:
+ *   reason - ログに出す理由
+ *   code   - 終了コード
+ * コール元:
+ *   shell_dispatch() の quit、run_shell()(シグナル / REQ / 標準入力の EOF)
+ * ===============================================================*/
+static void app_shutdown(const char *reason, int code)
+{
+    static int s_in = 0;
+    if (s_in) return;
+    s_in = 1;
+    const uint64_t st = timer_now();
+    uart_printf("\n[終了] 理由: %s\n", reason);
+    nvme_rdma_shutdown();   /* 相手に接続を残さない(CM の DREQ)*/
+    iscsi_iser_close();     /* 同上(iSER のイニシエータ)*/
+    const unsigned left = smp_halt_workers(1000u);
+    if (left) uart_printf("[終了] 止まらないワーカが %u 本ある(このまま進める)\n", left);
+    const unsigned dreq = nvmet_rdma_shutdown();   /* RDMA ターゲットの相手にも知らせる(ワーカを止めた後)*/
+    if (dreq) uart_printf("[終了] RDMA ターゲット: %u 本のキューに DREQ を送った\n", dreq);
+    mlx5_dev_t *devs[2] = { &s_dev0, &s_dev1 };
+    for (int i = 0; i < 2; i++) {
+        if (s_slot[i] < 0) continue;
+        (void)mlx5_hca_shutdown(devs[i], i ? "PF1" : "PF0");
+        vfio_disable_bus_master(s_slot[i]);
+    }
+    vfio_close_all();
+    uart_printf("[終了] 装置を返した (%u ms)。bye\n", (unsigned)((timer_now() - st) / 1000000u));
+    exit(code);
+}
+
 static int run_dual_pf(const char *bdf0, const char *bdf1)
 {
     s_bdf[0] = bdf0;
@@ -8777,6 +9021,8 @@ static int run_dual_pf(const char *bdf0, const char *bdf1)
     s_slot[1] = s1;
     if (bringup_pf(s0, &s_dev0, 0u, "PF0") != 0) return -1;
     if (bringup_pf(s1, &s_dev1, 1u, "PF1") != 0) return -1;
+    app_watch_start();
+    app_eq_job_start();
     run_shell(s0, s1);
     return 0;
 }
@@ -8792,6 +9038,14 @@ static int run_dual_pf(const char *bdf0, const char *bdf1)
  * ===============================================================*/
 int main(int argc, char **argv)
 {
+    /* **最初に全スレッドで止める**(この後に作るワーカ / 監視スレッドも受け継ぐ)。
+     * 受けるのは監視スレッドの signalfd だけ(app_watch_main())。 */
+    sigemptyset(&s_watch_sigs);
+    sigaddset(&s_watch_sigs, SIGINT);
+    sigaddset(&s_watch_sigs, SIGTERM);
+    sigaddset(&s_watch_sigs, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &s_watch_sigs, NULL);
+
     uart_puts("\nvfio_nvme -- ConnectX-4 / VFIO / NVMe-oF (RoCEv2 + TCP)\n\n");
 
     int rc = 0;

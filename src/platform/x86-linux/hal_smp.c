@@ -23,6 +23,10 @@ volatile int      g_core2_alive     = 0;
 volatile uint64_t g_core3_heartbeat = 0;
 volatile int      g_core3_alive     = 0;
 
+/* 終了のときにワーカを止める旗(smp_halt_workers())と、止まったことの返事。 */
+static volatile int s_halt_req = 0;
+static volatile int s_halt_ack[SMP_MAX_CORES];
+
 /* 性能分析用のコア別注入遅延(smp.h 参照)。 */
 volatile uint32_t g_sim_delay_us[SMP_MAX_CORES] = { 0 };
 
@@ -109,6 +113,12 @@ static void *worker_main(void *argp)
     unsigned idle_chk = 0;
     int sleeping = 0;
     for (;;) {
+        /* 終了の手順が装置を止める前に、このコアが装置に触らない状態へ入る(1 周に 1 回だけ読む)。 */
+        if (s_halt_req) {
+            s_halt_ack[a->core_index] = 1;
+            usleep(1000);
+            continue;
+        }
         if (sleeping || ++idle_chk >= 256u) {
             idle_chk = 0;
             sleeping = !job_core_has_jobs(a->core_index) && !net_core_has_rx(a->core_index);
@@ -184,6 +194,35 @@ int smp_boot_core(unsigned core)
         }
     }
     return 0;
+}
+
+/*=================================================================
+ * 起きている全ワーカに「止まれ」を出し、全員が止まるまで待つ(終了の手順用)。
+ * 止まったワーカはジョブも受信も回さず、眠って待つだけになる(再開はしない)。
+ * ジョブの step の中で長く待っているワーカは、その step を抜けるまで止まらない。
+ *
+ * 引数:
+ *   limit_ms - 待つ上限
+ * 戻り値:
+ *   止まらなかったワーカの数(0=全員止まった)
+ * コール元:
+ *   app_shutdown()(main.c)
+ * ===============================================================*/
+unsigned smp_halt_workers(unsigned limit_ms)
+{
+    s_halt_req = 1;
+    uint64_t start = timer_now();
+    for (;;) {
+        unsigned left = 0;
+        for (unsigned c = 1u; c < SMP_MAX_CORES; c++) {
+            volatile uint64_t *hb;
+            volatile int *alive;
+            core_slots(c, &hb, &alive);
+            if (*alive && !s_halt_ack[c]) left++;
+        }
+        if (left == 0u || timeout_ms(start, limit_ms)) return left;
+        usleep(100);
+    }
 }
 
 /*=================================================================

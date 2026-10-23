@@ -239,4 +239,8 @@ void nvmet_rdma_run_standalone(mlx5_dev_t *dev, const char *self_label, const ui
 
 job_result_t nvmet_rdma_job_step(job_t *self);
 
+/* 終了の手順用: 確立している全キューへ CM の DREQ を送る(IO キュー -> admin の順)。
+ * **ワーカを止めた後に呼ぶ**(GSI をこのスレッドが直接回す)。送った本数を返す。 */
+unsigned nvmet_rdma_shutdown(void);
+
 #endif /* NVMET_RDMA_H */

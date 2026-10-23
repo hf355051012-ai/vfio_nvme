@@ -14,5 +14,7 @@ void uart_puts(const char *s);
 void uart_putc(char c);
 
 int uart_check_ctrl_c(void);
+/* 0 以外なら uart_check_ctrl_c() が Ctrl-C と同じく 1 を返す(SIGINT / 終了の要求で実行中のコマンドを止める)。 */
+extern volatile int g_uart_abort;
 
 #endif /* UART_H */

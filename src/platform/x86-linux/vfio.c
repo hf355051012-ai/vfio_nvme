@@ -2,8 +2,10 @@
 #include "uart.h"
 
 #include <linux/vfio.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -31,6 +33,7 @@ typedef struct {
     uint64_t bar_off[6]; /* BAR の region のデバイス fd 内オフセット(vfio_map_bar で記録)*/
     uint64_t bar_size[6];
     int      bar_sysfs[6]; /* 1=BAR を sysfs の resource<N> から mmap した */
+    uint32_t dev_flags;    /* VFIO_DEVICE_GET_INFO の flags(VFIO_DEVICE_FLAGS_RESET を見る)*/
 } vfio_dev_t;
 
 static vfio_dev_t s_dev[VFIO_MAX_DEVICES];
@@ -195,6 +198,7 @@ int vfio_init(const char *pci_bdf)
     s_dev[slot].fd       = fd;
     s_dev[slot].cfg_off  = rinfo.offset;
     s_dev[slot].cfg_size = rinfo.size;
+    s_dev[slot].dev_flags = dinfo.flags;
     snprintf(s_dev[slot].bdf, sizeof(s_dev[slot].bdf), "%s", pci_bdf);
 
     uart_printf("[vfio] %s を掴んだ (slot=%d, group=%d, regions=%u, config=%u)\n",
@@ -462,6 +466,137 @@ int vfio_enable_bus_master(int dev)
  * コール元:
  *   remap_process_memory()
  * ===============================================================*/
+/*=================================================================
+ * VFIO_DEVICE_RESET(FLR)を行う。**vfio-pci も open のときに FLR を試みる**が、
+ * 失敗しても何も言わない。こちらで明示的に行い、結果をログに出す。
+ * リセットの後は Command レジスタが戻る(vfio-pci が保存した状態を復元する)ので、
+ * 呼び出し側で bus master を立て直すこと。
+ *
+ * 引数:
+ *   dev - スロット番号
+ * 戻り値:
+ *   0=成功、-1=非対応か失敗
+ * コール元:
+ *   bringup_pf()
+ * ===============================================================*/
+int vfio_device_reset(int dev)
+{
+    if (!dev_ok(dev)) return -1;
+    if (!(s_dev[dev].dev_flags & VFIO_DEVICE_FLAGS_RESET)) {
+        uart_printf("[vfio] %s: リセット(FLR)に対応していない\n", s_dev[dev].bdf);
+        return -1;
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc = ioctl(s_dev[dev].fd, VFIO_DEVICE_RESET);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    if (rc < 0) {
+        uart_printf("[vfio] %s: VFIO_DEVICE_RESET 失敗 (errno=%d、%ld ms)\n", s_dev[dev].bdf, errno, ms);
+        return -1;
+    }
+    uart_printf("[vfio] %s: FLR 済み (%ld ms)\n", s_dev[dev].bdf, ms);
+    return 0;
+}
+
+/*=================================================================
+ * Command レジスタの Bus Master Enable だけを落とす。
+ * コール元:
+ *   app_shutdown()(main.c)
+ * ===============================================================*/
+void vfio_disable_bus_master(int dev)
+{
+    if (!dev_ok(dev)) return;
+    uint32_t cmd = vfio_cfg_read32(dev, 0x04);
+    vfio_cfg_write32(dev, 0x04, cmd & ~0x4u);
+}
+
+/*=================================================================
+ * 指定した割り込み(REQ / ERR)に eventfd を結びつける。
+ *
+ * 引数:
+ *   dev   - スロット番号
+ *   index - VFIO_PCI_REQ_IRQ_INDEX / VFIO_PCI_ERR_IRQ_INDEX
+ *   name  - ログ用
+ * 戻り値:
+ *   eventfd(非ブロッキング)。無ければ -1
+ * コール元:
+ *   vfio_req_eventfd(), vfio_err_eventfd()
+ * ===============================================================*/
+static int irq_eventfd(int dev, unsigned index, const char *name)
+{
+    if (!dev_ok(dev)) return -1;
+    struct vfio_irq_info ii;
+    memset(&ii, 0, sizeof(ii));
+    ii.argsz = sizeof(ii);
+    ii.index = index;
+    if (ioctl(s_dev[dev].fd, VFIO_DEVICE_GET_IRQ_INFO, &ii) < 0 || ii.count < 1) {
+        uart_printf("[vfio] %s: %s 割り込みが無い\n", s_dev[dev].bdf, name);
+        return -1;
+    }
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return -1;
+    uint8_t buf[sizeof(struct vfio_irq_set) + sizeof(int32_t)];
+    struct vfio_irq_set *is = (struct vfio_irq_set *)(void *)buf;
+    is->argsz = sizeof(buf);
+    is->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+    is->index = index;
+    is->start = 0;
+    is->count = 1;
+    int32_t fd32 = efd;
+    memcpy(is->data, &fd32, sizeof(fd32));
+    if (ioctl(s_dev[dev].fd, VFIO_DEVICE_SET_IRQS, is) < 0) {
+        uart_printf("[vfio] %s: %s 割り込みを登録できない (errno=%d)\n", s_dev[dev].bdf, name, errno);
+        close(efd);
+        return -1;
+    }
+    return efd;
+}
+
+/* **REQ はカーネルが「装置を返せ」と言うとき(unbind)に鳴る。** 登録しないと vfio-pci は
+ * `No device request channel registered, blocked until released by user` と言って、
+ * プロセスが装置を放すまで unbind を止めたままにする。 */
+int vfio_req_eventfd(int dev) { return irq_eventfd(dev, VFIO_PCI_REQ_IRQ_INDEX, "REQ"); }
+/* ERR は AER(PCIe のエラー)を受けたときに鳴る。 */
+int vfio_err_eventfd(int dev) { return irq_eventfd(dev, VFIO_PCI_ERR_IRQ_INDEX, "ERR"); }
+
+/*=================================================================
+ * **シグナルハンドラから呼ぶ。** pread / pwrite(async-signal-safe)だけで全装置の
+ * Bus Master Enable を落とす。落とせば NIC は DMA を出せないので、この後プロセスが
+ * 死んで IOMMU のマップが外れても、NIC が外れた番地へ書きに行くことはない。
+ * コール元:
+ *   fatal_signal()(main.c)
+ * ===============================================================*/
+void vfio_emergency_stop_dma(void)
+{
+    for (int i = 0; i < s_ndev; i++) {
+        if (s_dev[i].fd < 0) continue;
+        uint16_t cmd = 0;
+        const off_t off = (off_t)(s_dev[i].cfg_off + 0x04);
+        if (pread(s_dev[i].fd, &cmd, sizeof(cmd), off) != (ssize_t)sizeof(cmd)) continue;
+        cmd = (uint16_t)(cmd & ~0x4u);
+        (void)!pwrite(s_dev[i].fd, &cmd, sizeof(cmd), off);
+    }
+}
+
+/*=================================================================
+ * 装置・グループ・コンテナの fd を全部閉じる。装置の fd を閉じると vfio-pci が
+ * (ロックが取れれば)FLR し、コンテナを閉じると IOMMU のマップが外れる。
+ * **閉じる前に FW を止め、bus master を落としておくこと。**
+ * コール元:
+ *   app_shutdown()(main.c)
+ * ===============================================================*/
+void vfio_close_all(void)
+{
+    for (int i = 0; i < s_ndev; i++) {
+        if (s_dev[i].fd >= 0) { close(s_dev[i].fd); s_dev[i].fd = -1; }
+    }
+    for (int i = 0; i < s_ngrp; i++) {
+        if (s_grp[i].fd >= 0) { close(s_grp[i].fd); s_grp[i].fd = -1; }
+    }
+    if (s_container >= 0) { close(s_container); s_container = -1; }
+}
+
 int vfio_dma_map(void *vaddr, uint64_t iova, uint64_t size)
 {
     if (s_container < 0) return -1;

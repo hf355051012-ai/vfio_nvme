@@ -45,8 +45,14 @@ void uart_puts(const char *s)
  * コール元:
  *   tcp_poll_once_ex()
  * ===============================================================*/
+volatile int g_uart_abort = 0;
+
 int uart_check_ctrl_c(void)
 {
+    if (g_uart_abort) {
+        g_uart_abort = 0;
+        return 1;
+    }
     static int inited = 0;
     if (!inited) {
         int fl = fcntl(0, F_GETFL, 0);

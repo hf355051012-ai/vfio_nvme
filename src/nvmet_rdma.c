@@ -2208,3 +2208,39 @@ void nvmet_rdma_run_standalone(mlx5_dev_t *dev, const char *self_label, const ui
     uart_printf("[nvmet-rdma] %s で常駐ターゲットを開始しました(外部ホストの接続待ち)\n",
                 self_label);
 }
+
+/*=================================================================
+ * 終了の手順用。確立している全キューへ CM の DREQ を送る(IO キュー -> admin の順。
+ * Linux のホストも同じ順で畳む)。**送らずに装置を止めると、相手は RC QP の再送が
+ * 尽きるまで気付かない**(Linux の nvme-rdma で約 2 分。PLAN_recovery.md の R0)。
+ * DREP は 300 ms だけ待つ(返らなくても先へ進む)。
+ *
+ * **ワーカを止めた後に呼ぶこと**(GSI をこのスレッドが直接回す)。
+ *
+ * 戻り値:
+ *   DREQ を送った本数
+ * コール元:
+ *   app_shutdown()(main.c)
+ * ===============================================================*/
+unsigned nvmet_rdma_shutdown(void)
+{
+    unsigned sent = 0;
+    for (unsigned k = 0; k < NVMETR_INSTANCES; k++) {
+        nvmetr_inst_t *in = &s_nr_inst[k];
+        for (int q = 0; q < in->io_spawned && q < (int)NVMET_RDMA_IO_QUEUES; q++) {
+            rdma_cm_ctx_t *cm = &in->io_ctx[q].cm;
+            if (cm->dev != 0 && cm->gsi_qp != 0 && cm->established) {
+                (void)rdma_cm_disconnect(cm, 300u);
+                cm->established = 0;
+                sent++;
+            }
+        }
+        rdma_cm_ctx_t *cm = &in->ctx.cm;
+        if (cm->dev != 0 && cm->gsi_qp != 0 && cm->established) {
+            (void)rdma_cm_disconnect(cm, 300u);
+            cm->established = 0;
+            sent++;
+        }
+    }
+    return sent;
+}

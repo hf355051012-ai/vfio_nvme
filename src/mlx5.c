@@ -11,6 +11,7 @@
 #include "nvme_rdma.h"
 #include "nvmet_rdma.h"
 #include <stddef.h>
+#include <string.h>
 #include "platform.h"
 
 static inline uint32_t mlx5_read32(const mlx5_dev_t *dev, uint64_t off) {
@@ -48,6 +49,32 @@ static int mlx5_set_hca_cap_general(mlx5_dev_t *dev, const uint8_t *cap_in);
 static int mlx5_query_hca_cap_eth_offloads(mlx5_dev_t *dev, uint32_t *out_max_lso_bytes); // 2026-08-10、LSO対応
 static int mlx5_init_hca(mlx5_dev_t *dev);
 #define MLX5_HCA_CAP_BYTES 256u // 定義根拠は下記フェーズ3セクションのコメント参照
+
+/* EQ のイベントの種別(Linux の include/linux/mlx5/device.h の enum mlx5_event)。 */
+#define MLX5_EVT_PATH_MIG          0x01u
+#define MLX5_EVT_COMM_EST          0x02u
+#define MLX5_EVT_SQ_DRAINED        0x03u
+#define MLX5_EVT_CQ_ERROR          0x04u
+#define MLX5_EVT_WQ_CATAS_ERROR    0x05u
+#define MLX5_EVT_PATH_MIG_FAILED   0x07u
+#define MLX5_EVT_INTERNAL_ERROR    0x08u
+#define MLX5_EVT_PORT_CHANGE       0x09u
+#define MLX5_EVT_PAGE_REQUEST      0x0bu
+#define MLX5_EVT_WQ_INVAL_REQ      0x10u
+#define MLX5_EVT_WQ_ACCESS_ERROR   0x11u
+#define MLX5_EVT_SRQ_CATAS_ERROR   0x12u
+#define MLX5_EVT_SRQ_LAST_WQE      0x13u
+#define MLX5_EVT_SRQ_RQ_LIMIT      0x14u
+#define MLX5_EVT_PORT_MODULE       0x16u
+#define MLX5_EVT_TEMP_WARN         0x17u
+#define MLX5_EVT_GENERAL           0x22u
+/* Linux の MLX5_ASYNC_EVENT_MASK(eq.c)と同じ組。 */
+#define MLX5_EQ_ASYNC_MASK ((1ull << MLX5_EVT_PATH_MIG) | (1ull << MLX5_EVT_COMM_EST) | \
+                            (1ull << MLX5_EVT_SQ_DRAINED) | (1ull << MLX5_EVT_CQ_ERROR) | \
+                            (1ull << MLX5_EVT_WQ_CATAS_ERROR) | (1ull << MLX5_EVT_PATH_MIG_FAILED) | \
+                            (1ull << MLX5_EVT_WQ_INVAL_REQ) | (1ull << MLX5_EVT_WQ_ACCESS_ERROR) | \
+                            (1ull << MLX5_EVT_PORT_CHANGE) | (1ull << MLX5_EVT_SRQ_CATAS_ERROR) | \
+                            (1ull << MLX5_EVT_SRQ_LAST_WQE) | (1ull << MLX5_EVT_SRQ_RQ_LIMIT))
 
 // フェーズ4(下記)の前方宣言。
 static int mlx5_alloc_uar(mlx5_dev_t *dev, uint32_t *out_uarn);
@@ -134,6 +161,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
                 label, (uint32_t)(dev->bar0_base >> 32), (uint32_t)dev->bar0_base,
                 (unsigned)dev->pf_index);
     dev->fw_pages_used = 0;
+    dev->hca_enabled = 0;
     dev->bringup_generation++;
 
     {
@@ -249,6 +277,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
         return -1;
     }
     uart_printf("mlx5: ENABLE_HCA ok\n");
+    dev->hca_enabled = 1;
 
     uint16_t current_issi = 0;
     uint32_t supported_issi_dw0 = 0;
@@ -374,12 +403,23 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
     }
     uart_printf("mlx5: ALLOC_UAR ok: uarn=%u\n", uarn);
 
+    /* 購読するイベント。Linux の MLX5_ASYNC_EVENT_MASK(eq.c)+ ページ要求(Linux は別の EQ)+
+     * 能力で決まるもの(gather_async_events_mask())。能力のビット位置は struct mlx5_ifc_cmd_hca_cap_bits:
+     * page_request_disable = bit 0x6(byte 0 の 0x02)、port_module_event = bit 0x1b0(byte 54 の 0x80)、
+     * temp_warn_event = bit 0x1d0(byte 58 の 0x80)、general_notification_event = bit 0x1d2(byte 58 の 0x20)。 */
+    dev->eq_mask = MLX5_EQ_ASYNC_MASK;
+    if (!(hca_cap[0] & 0x02u)) dev->eq_mask |= 1ull << MLX5_EVT_PAGE_REQUEST;
+    if (hca_cap[54] & 0x80u)   dev->eq_mask |= 1ull << MLX5_EVT_PORT_MODULE;
+    if (hca_cap[58] & 0x80u)   dev->eq_mask |= 1ull << MLX5_EVT_TEMP_WARN;
+    if (hca_cap[58] & 0x20u)   dev->eq_mask |= 1ull << MLX5_EVT_GENERAL;
+    dev->eq_mask &= g_mlx5_eq_mask_and;   /* VFIO_NVME_EQMASK(陰性対照。0 で何も購読しない = R2 の前と同じ)*/
+
     uint32_t eqn = 0;
     if (mlx5_create_eq(dev, uarn, &eqn) != 0) {
         uart_printf("mlx5: CREATE_EQ failed\n");
         return -1;
     }
-    uart_printf("mlx5: CREATE_EQ ok: eqn=%u\n", eqn);
+    uart_printf("mlx5: CREATE_EQ ok: eqn=%u event_bitmask=0x%llx\n", eqn, (unsigned long long)dev->eq_mask);
 
     uint32_t pdn = 0;
     if (mlx5_alloc_pd(dev, &pdn) != 0) {
@@ -562,6 +602,23 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
 
     (void)mlx5_nic_vport_set_allmulti(dev, 1);
     mlx5_dump_nic_vport_context(dev, "bring-up 直後");
+
+    /* **bring-up の間に溜まったイベントを読み、FW のページ要求に答えておく。** FW は INIT_HCA の後に
+     * 追加のページを求める(Linux は pages EQ で受けて渡す)。答えないうちは出し直してくるので、
+     * イベントが 100 ms 来なくなるまで読む(上限 2 秒)。 */
+    {
+        const uint64_t t0 = timer_now();
+        uint64_t last = t0;
+        unsigned total = 0;
+        while (!timeout_ms(t0, 2000u)) {
+            const unsigned n = mlx5_eq_poll(dev);
+            total += n;
+            if (n) last = timer_now();
+            else if (timeout_ms(last, 100u)) break;
+        }
+        uart_printf("mlx5: bring-up 中のイベント %u 個を読んだ (%u ms)。FW に渡したページ 計 %u\n",
+                    total, (unsigned)((timer_now() - t0) / 1000000u), dev->fw_pages_used);
+    }
     uart_printf("mlx5: ===== %s bringup complete =====\n", label);
     return 0;
 }
@@ -994,6 +1051,122 @@ static int mlx5_manage_pages_give(mlx5_dev_t *dev, uint16_t function_id, int32_t
     return 0;
 }
 
+#define MLX5_CMD_OP_TEARDOWN_HCA 0x103u
+#define MLX5_TEARDOWN_PROFILE_GRACEFUL     0x0u
+#define MLX5_TEARDOWN_PROFILE_FORCE        0x1u
+
+/*=================================================================
+ * 終了処理用のコマンド発行。**コマンドの排他を 1 秒だけ待ち、取れなければ
+ * 排他なしで出す。** 終了のときはワーカを止めてから呼ぶので普通は空いているが、
+ * 止まりきらなかったワーカが排他を握ったまま固まっていると、mlx5_cmd_exec() では
+ * 終了処理まで永久に止まる。
+ *
+ * 引数 / 戻り値: mlx5_cmd_exec() と同じ
+ * コール元:
+ *   mlx5_teardown_hca()
+ * ===============================================================*/
+static int mlx5_cmd_exec_shutdown(mlx5_dev_t *dev, const uint8_t *in, uint32_t in_len, void *out, uint32_t out_len)
+{
+    const uint64_t st = timer_now();
+    int locked = 0;
+    while (!timeout_ms(st, 1000u)) {
+        if (!__atomic_exchange_n(&s_mlx5_cmd_lock, 1u, __ATOMIC_ACQUIRE)) { locked = 1; break; }
+        __builtin_ia32_pause();
+    }
+    if (!locked) uart_printf("mlx5: 終了処理: コマンドの排他が 1 秒空かないので、排他なしで出す\n");
+    int rc = mlx5_cmd_exec_locked(dev, in, in_len, out, out_len);
+    if (locked) smp_spin_unlock(&s_mlx5_cmd_lock);
+    return rc;
+}
+
+/* 出力の先頭 8 バイト(status / syndrome)を見る。0=成功。 */
+static int mlx5_shutdown_status(const char *label, const char *what, int rc, const uint8_t *out)
+{
+    if (rc != 0) {
+        uart_printf("mlx5: %s: %s: コマンドが返らない\n", label, what);
+        return -1;
+    }
+    if (out[0] != 0) {
+        uint32_t syndrome = ((uint32_t)out[4] << 24) | ((uint32_t)out[5] << 16) |
+                             ((uint32_t)out[6] << 8) | out[7];
+        uart_printf("mlx5: %s: %s: status=0x%02x syndrome=0x%08x\n", label, what, out[0], syndrome);
+        return -1;
+    }
+    return 0;
+}
+
+/*=================================================================
+ * TEARDOWN_HCA(Linux の mlx5_cmd_teardown_hca() / mlx5_cmd_force_teardown_hca())。
+ * profile=GRACEFUL で断られたら FORCE を出す。FORCE は出力の state(bit 0x7f =
+ * out[15] の bit0)が 1 なら失敗。
+ *
+ * 引数:
+ *   dev   - 対象 HCA
+ *   label - ログ用の名前
+ * 戻り値:
+ *   0=止まった、-1=どちらも断られた
+ * コール元:
+ *   mlx5_hca_shutdown()
+ * ===============================================================*/
+static int mlx5_teardown_hca(mlx5_dev_t *dev, const char *label)
+{
+    for (unsigned prof = MLX5_TEARDOWN_PROFILE_GRACEFUL; prof <= MLX5_TEARDOWN_PROFILE_FORCE; prof++) {
+        uint8_t in[16] = {0}, out[16] = {0};
+        in[0] = (uint8_t)(MLX5_CMD_OP_TEARDOWN_HCA >> 8);
+        in[1] = (uint8_t)(MLX5_CMD_OP_TEARDOWN_HCA & 0xffu);
+        in[10] = (uint8_t)(prof >> 8);
+        in[11] = (uint8_t)prof;
+        const char *what = (prof == MLX5_TEARDOWN_PROFILE_GRACEFUL) ? "TEARDOWN_HCA(graceful)" : "TEARDOWN_HCA(force)";
+        int rc = mlx5_cmd_exec_shutdown(dev, in, sizeof(in), out, sizeof(out));
+        if (mlx5_shutdown_status(label, what, rc, out) != 0) continue;
+        if (prof == MLX5_TEARDOWN_PROFILE_FORCE && (out[15] & 0x1u)) {
+            uart_printf("mlx5: %s: TEARDOWN_HCA(force): state=FAIL\n", label);
+            continue;
+        }
+        uart_printf("mlx5: %s: %s ok\n", label, what);
+        return 0;
+    }
+    return -1;
+}
+
+/*=================================================================
+ * 終了時に FW を止める(TEARDOWN_HCA)。**呼ぶ前にワーカを止めておくこと**
+ * (止めずに呼ぶと、ワーカが壊れた QP / CQ を叩き続ける)。失敗しても先へ進む
+ * (この後の bus master の解除と FLR が残りを片付ける)。
+ *
+ * **TEARDOWN_HCA の後は FW にコマンドを出さない。** QP / CQ / EQ などを壊さずに
+ * TEARDOWN_HCA すると、その後の MANAGE_PAGES(TAKE)は 15 秒待っても、DISABLE_HCA は
+ * 2 秒待っても返らなかった(Precision の FW 14.29)。Linux も TEARDOWN の後に
+ * ページの回収と DISABLE_HCA を出すのは資源を全部壊した後の通常の unload だけで、
+ * 資源を残したまま止める fast / force teardown の後はエラー状態へ移り、FW には何も
+ * 聞かずにページを取り戻す(main.c の mlx5_try_fast_unload()、pagealloc.c の
+ * reclaim_pages_cmd())。FW がプロセスのメモリへ書かないことは、呼び出し側が
+ * bus master を落として保証する。
+ *
+ * 引数:
+ *   dev   - 対象 HCA
+ *   label - ログ用の名前
+ * 戻り値:
+ *   0=全部成功、-1=どれかが失敗
+ * コール元:
+ *   app_shutdown()(main.c)
+ * ===============================================================*/
+int mlx5_hca_shutdown(mlx5_dev_t *dev, const char *label)
+{
+    if (!dev->hca_enabled) return 0;
+    if (mlx5_read32(dev, MLX5_ISEG_FW_REV) == 0xffffffffu) {
+        uart_printf("mlx5: %s: BAR0 が全 1(装置が見えない)。FW を止める手順は飛ばす\n", label);
+        return -1;
+    }
+    const uint64_t st = timer_now();
+    int ng = 0;
+    ng |= mlx5_teardown_hca(dev, label);
+    dev->hca_enabled = 0;   /* 成否によらず、この後は FW にコマンドを出さない */
+    uart_printf("mlx5: %s: FW を止めた (%u ms)%s\n", label,
+                (unsigned)((timer_now() - st) / 1000000u), ng ? " -- 一部失敗" : "");
+    return ng ? -1 : 0;
+}
+
 #define MLX5_CMD_OP_QUERY_ISSI 0x10au
 #define MLX5_CMD_OP_SET_ISSI   0x10bu
 
@@ -1338,8 +1511,9 @@ static int mlx5_alloc_uar(mlx5_dev_t *dev, uint32_t *out_uarn) {
 _Static_assert(MLX5_EQ_NUM_ENTRIES == 64u, "MLX5_EQ_BUF_SIZE/MLX5_EQE_SIZE assumption changed");
 
 /*=================================================================
- * CREATE_EQ で Event Queue を作る。このドライバはポーリング専用で割り込みを
- * 使わないため、CREATE_CQ が要求する eqn を満たすための最小限のダミー。
+ * CREATE_EQ で Event Queue を作る。割り込みは使わない(arm しない)。CQ は arm しないので
+ * 完了のイベントは来ず、来るのは event_bitmask(dev->eq_mask)で購読した非同期イベント
+ * だけ。中身は core0 が mlx5_eq_poll() で読む。
  *
  * 引数:
  *   dev     - 対象 HCA
@@ -1370,6 +1544,12 @@ static int mlx5_create_eq(mlx5_dev_t *dev, uint32_t uarn, uint32_t *out_eqn) {
     in[16 + 22] = 0x00; // intr上位4bit=0
     in[16 + 23] = 0x00; // intr下位8bit=0
     in[16 + 24] = 0u;   // log_page_size=0 (4KB)
+    /* event_bitmask[0](bit 0x2c0 = byte 88 からの 64bit BE。Linux の create_map_eq() も mask[0] を
+     * cpu_to_be64 で置く)。 */
+    for (unsigned b = 0; b < 8; b++) {
+        in[88 + b] = (uint8_t)(dev->eq_mask >> (56 - 8 * b));
+    }
+    dev->eq_cc = 0;
 
     uint64_t eq_pa = mlx5_dma_addr((volatile void *)(uintptr_t)(uint64_t)dev->eq_buf_cpu);
     unsigned pas_off = 272;
@@ -1395,6 +1575,301 @@ static int mlx5_create_eq(mlx5_dev_t *dev, uint32_t uarn, uint32_t *out_eqn) {
         *out_eqn = out[11];
     }
     return 0;
+}
+
+/* ---- EQ を読む(PLAN_recovery.md の R2) ---- */
+
+/* CI を書くドアベル(Linux の MLX5_EQ_DOORBELL_OFFSET 0x40)。+8 は arm しない更新(eq_update_ci() の
+ * `doorbell + (arm ? 0 : 2)`、32bit 単位で 2 つ先)。値は (cons_index & 0xffffff) | (eqn << 24) の BE。 */
+#define MLX5_EQ_DOORBELL_NOARM 0x48u
+/* 1 回の呼び出しで読む上限と、途中で CI を書き戻す間隔(64 エントリの EQ を溢れさせないため)。 */
+#define MLX5_EQ_POLL_BUDGET    64u
+#define MLX5_EQ_CI_UPDATE_EACH 16u
+#define MLX5_EQ_LOG_DEPTH      16u
+
+typedef struct {
+    uint64_t at_ns;
+    uint8_t  type;
+    uint8_t  sub_type;
+    uint8_t  aux;      /* CQ_ERROR の syndrome / QP 系の type / PORT_CHANGE のポート番号 */
+    uint32_t num;      /* CQN / QPN・SQN・RQN / ページ数(符号付き)*/
+} mlx5_eq_log_t;
+
+typedef struct {
+    uint32_t total;
+    uint32_t by_type[64];
+    uint32_t unknown;          /* 64 以上の種別 */
+    uint32_t page_give_ok;     /* ページ要求に GIVE で答えた回数 */
+    uint32_t page_give_pages;
+    uint32_t page_give_fail;
+    uint32_t page_reclaim_req; /* 回収の要求(負のページ数)。答えずにページは FW に預けたまま */
+    uint32_t page_cant_give;   /* CANT_GIVE で「渡せない」と伝えた回数 */
+    uint32_t page_superseded;  /* 同じ読み取りの中で後の要求に置き換わり、答えなかった要求 */
+    uint32_t page_pend_events; /* この読み取りで来た要求の数(mlx5_eq_poll() の中だけで使う)*/
+    int32_t  page_pend_n;
+    uint16_t page_pend_func;
+    volatile uint32_t link_gen;   /* PORT_CHANGE の DOWN / ACTIVE を受けるたびに +1 */
+    volatile int      link_up;    /* 1=ACTIVE / 0=DOWN / -1=まだ来ていない */
+    uint32_t log_head;
+    mlx5_eq_log_t log[MLX5_EQ_LOG_DEPTH];
+} mlx5_eq_stat_t;
+
+/* 購読するイベントを絞る(main.c が環境変数 VFIO_NVME_EQMASK から入れる)。既定は全部。 */
+uint64_t g_mlx5_eq_mask_and = ~0ull;
+/* 0 にするとページ要求に答えない(試験用。FW が要求を出し直し続けるので、EQ が一周する場面を作れる)。 */
+int g_mlx5_eq_answer_pages = 1;
+
+static mlx5_eq_stat_t s_eq_stat[2] = { { .link_up = -1 }, { .link_up = -1 } };
+
+static const char *mlx5_evt_name(uint8_t t)
+{
+    switch (t) {
+    case MLX5_EVT_PATH_MIG:        return "PATH_MIG";
+    case MLX5_EVT_COMM_EST:        return "COMM_EST";
+    case MLX5_EVT_SQ_DRAINED:      return "SQ_DRAINED";
+    case MLX5_EVT_CQ_ERROR:        return "CQ_ERROR";
+    case MLX5_EVT_WQ_CATAS_ERROR:  return "WQ_CATAS_ERROR";
+    case MLX5_EVT_PATH_MIG_FAILED: return "PATH_MIG_FAILED";
+    case MLX5_EVT_INTERNAL_ERROR:  return "INTERNAL_ERROR";
+    case MLX5_EVT_PORT_CHANGE:     return "PORT_CHANGE";
+    case MLX5_EVT_PAGE_REQUEST:    return "PAGE_REQUEST";
+    case MLX5_EVT_WQ_INVAL_REQ:    return "WQ_INVAL_REQ_ERROR";
+    case MLX5_EVT_WQ_ACCESS_ERROR: return "WQ_ACCESS_ERROR";
+    case MLX5_EVT_SRQ_CATAS_ERROR: return "SRQ_CATAS_ERROR";
+    case MLX5_EVT_SRQ_LAST_WQE:    return "SRQ_LAST_WQE";
+    case MLX5_EVT_SRQ_RQ_LIMIT:    return "SRQ_RQ_LIMIT";
+    case MLX5_EVT_PORT_MODULE:     return "PORT_MODULE";
+    case MLX5_EVT_TEMP_WARN:       return "TEMP_WARN";
+    case MLX5_EVT_GENERAL:         return "GENERAL";
+    default:                       return "?";
+    }
+}
+
+static uint32_t eqe_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/*=================================================================
+ * EQE を 1 個処理する。並びは Linux の struct mlx5_eqe(type = byte 1、sub_type = byte 3、
+ * data = byte 32 から 28 バイト、owner = byte 63)と、data の各形:
+ *   mlx5_eqe_cq_err      cqn = data+0(BE32)、syndrome = data+11
+ *   mlx5_eqe_qp_srq      type = data+20、qp_srq_n = data+24(下位 24bit)
+ *   mlx5_eqe_port_state  port = data+8 の上位 4bit
+ *   mlx5_eqe_page_req    func_id = data+2(BE16)、num_pages = data+4(BE32、符号付き)
+ *   mlx5_eqe_port_module module = data+1、module_status = data+3、error_type = data+6
+ *   mlx5_eqe_temp_warning sensor_warning_msb / lsb = data+0 / data+8(BE64)
+ * **R2 では記録と表示だけ**(キューの立て直しは R3、リンクの追従は R4、HCA の作り直しは R5)。
+ * ページ要求だけはここで答える。
+ * ===============================================================*/
+static void mlx5_eq_handle(mlx5_dev_t *dev, const uint8_t *e)
+{
+    mlx5_eq_stat_t *st = &s_eq_stat[dev->pf_index & 1u];
+    const char *pf = dev->pf_index ? "PF1" : "PF0";
+    const uint8_t type = e[1], sub = e[3];
+    const uint8_t *d = e + 32;
+    mlx5_eq_log_t lg = { .at_ns = timer_now(), .type = type, .sub_type = sub };
+    st->total++;
+    if (type < 64u) st->by_type[type]++; else st->unknown++;
+
+    switch (type) {
+    case MLX5_EVT_PORT_CHANGE: {
+        lg.aux = (uint8_t)(d[8] >> 4);
+        const char *what = sub == 1u ? "DOWN" : sub == 4u ? "ACTIVE" : "その他";
+        if (sub == 1u || sub == 4u) {
+            st->link_up = (sub == 4u);
+            st->link_gen++;
+        }
+        uart_printf("[eq] %s: ポート %u の状態が変わった: %s (sub_type=%u)\n", pf, lg.aux, what, sub);
+        break;
+    }
+    case MLX5_EVT_PAGE_REQUEST:
+        /* ここでは答えない。mlx5_eq_poll() が 1 回の読み取りの最後の要求にだけ答える。 */
+        st->page_pend_func = (uint16_t)(((uint16_t)d[2] << 8) | d[3]);
+        st->page_pend_n = (int32_t)eqe_be32(d + 4);
+        st->page_pend_events++;
+        lg.num = (uint32_t)st->page_pend_n;
+        break;
+    case MLX5_EVT_CQ_ERROR:
+        lg.num = eqe_be32(d) & 0xffffffu;
+        lg.aux = d[11];
+        uart_printf("[eq] %s: !! CQ_ERROR cqn=%u syndrome=0x%02x\n", pf, lg.num, lg.aux);
+        break;
+    case MLX5_EVT_WQ_CATAS_ERROR:
+    case MLX5_EVT_WQ_INVAL_REQ:
+    case MLX5_EVT_WQ_ACCESS_ERROR:
+    case MLX5_EVT_PATH_MIG_FAILED:
+    case MLX5_EVT_SRQ_CATAS_ERROR:
+        lg.aux = d[20];
+        lg.num = eqe_be32(d + 24) & 0xffffffu;
+        uart_printf("[eq] %s: !! %s %s=%u\n", pf, mlx5_evt_name(type),
+                    lg.aux == 0u ? "qpn" : lg.aux == 1u ? "rqn" : lg.aux == 2u ? "sqn" : "num", lg.num);
+        break;
+    case MLX5_EVT_PORT_MODULE:
+        /* module_status: 1=挿さって使える / 2=抜けた / 3=エラー(error_type はこのときだけ意味がある)。 */
+        lg.aux = d[1];
+        lg.num = d[3];
+        if (d[3] == 3u)
+            uart_printf("[eq] %s: !! PORT_MODULE module=%u エラー error_type=%u\n", pf, d[1], d[6]);
+        else
+            uart_printf("[eq] %s: PORT_MODULE module=%u %s\n", pf, d[1],
+                        d[3] == 1u ? "挿さっている" : d[3] == 2u ? "抜けた" : "状態不明");
+        break;
+    case MLX5_EVT_TEMP_WARN:
+        uart_printf("[eq] %s: !! TEMP_WARN sensor=0x%08x%08x%08x%08x\n", pf,
+                    eqe_be32(d), eqe_be32(d + 4), eqe_be32(d + 8), eqe_be32(d + 12));
+        break;
+    case MLX5_EVT_COMM_EST:
+    case MLX5_EVT_SQ_DRAINED:
+    case MLX5_EVT_SRQ_LAST_WQE:
+    case MLX5_EVT_SRQ_RQ_LIMIT:
+        /* 正常な動作でも出る(COMM_EST は RTR の間に最初のパケットが届いたとき)。数えるだけ。 */
+        lg.aux = d[20];
+        lg.num = eqe_be32(d + 24) & 0xffffffu;
+        break;
+    default:
+        uart_printf("[eq] %s: %s (type=0x%02x sub_type=%u)\n", pf, mlx5_evt_name(type), type, sub);
+        break;
+    }
+    st->log[st->log_head++ % MLX5_EQ_LOG_DEPTH] = lg;
+}
+
+/* MANAGE_PAGES の op_mod=CANT_GIVE(0)で「渡せない」と伝える(Linux の page_notify_fail())。
+ * 伝えないと FW は要求を出し直し続ける。 */
+static void mlx5_manage_pages_cant_give(mlx5_dev_t *dev, uint16_t func)
+{
+    uint8_t in[16] = {0}, out[16] = {0};
+    in[0] = (uint8_t)(MLX5_CMD_OP_MANAGE_PAGES >> 8);
+    in[1] = (uint8_t)(MLX5_CMD_OP_MANAGE_PAGES & 0xffu);
+    in[10] = (uint8_t)(func >> 8);
+    in[11] = (uint8_t)func;
+    if (mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0 || out[0] != 0)
+        uart_printf("mlx5: MANAGE_PAGES(CANT_GIVE) が通らない (status=0x%02x)\n", out[0]);
+}
+
+/*=================================================================
+ * 1 回の読み取りで来たページ要求のうち、**最後の 1 つにだけ答える。**
+ * FW は答えが来るまで要求を出し直す(Precision の FW 14.29 では、bring-up の間に溜まった
+ * 要求が 3,291 から 64 ずつ減りながら 20 個並んだ)。溜まった全部に答えると与えすぎ、
+ * 直後に返却を求められる(最初の版で 5,638 ページ与えて 2,283 ページの返却を求められた)。
+ * 最後の要求が FW の今の不足分なので、それだけに答える。
+ *
+ * 正 = GIVE(足りなければ CANT_GIVE)、負 = 返却の申し出(TAKE は実装していないので、
+ * 記録だけして FW に預けたままにする。プール(MLX5_MAX_FW_PAGES)から出したページを
+ * 戻す仕組みが無いため)。
+ * ===============================================================*/
+static void mlx5_eq_answer_pages(mlx5_dev_t *dev, mlx5_eq_stat_t *st)
+{
+    const char *pf = dev->pf_index ? "PF1" : "PF0";
+    const int32_t n = st->page_pend_n;
+    const uint16_t func = st->page_pend_func;
+    st->page_superseded += st->page_pend_events - 1u;
+    st->page_pend_events = 0;
+    if (n > 0) {
+        if ((uint32_t)n <= MLX5_MAX_FW_PAGES - dev->fw_pages_used && mlx5_manage_pages_give(dev, func, n) == 0) {
+            st->page_give_ok++;
+            st->page_give_pages += (uint32_t)n;
+            uart_printf("[eq] %s: FW のページ要求に答えた (func=%u、%d ページ、合計 %u)\n",
+                        pf, func, (int)n, dev->fw_pages_used);
+        } else {
+            st->page_give_fail++;
+            st->page_cant_give++;
+            mlx5_manage_pages_cant_give(dev, func);
+            uart_printf("[eq] %s: !! FW のページ要求 %d ページに答えられない (残り %u)。CANT_GIVE を返した\n",
+                        pf, (int)n, (unsigned)(MLX5_MAX_FW_PAGES - dev->fw_pages_used));
+        }
+    } else if (n < 0) {
+        st->page_reclaim_req++;
+        uart_printf("[eq] %s: FW がページの返却を申し出た (%d ページ)。預けたままにする\n", pf, (int)n);
+    }
+}
+
+/* consumer counter を FW へ知らせる(arm しない)。 */
+static void mlx5_eq_update_ci(mlx5_dev_t *dev)
+{
+    const uint32_t val = (dev->eq_cc & 0xffffffu) | (dev->eqn << 24);
+    mmio_write32(dev->bar0_base + (uint64_t)dev->uarn * 4096u + MLX5_EQ_DOORBELL_NOARM,
+                 __builtin_bswap32(val));
+}
+
+/*=================================================================
+ * EQ に溜まった EQE を読む。EQE が有効かは Linux の next_eqe_sw() と同じく
+ * `(owner & 1) == !!(cc & nent)`(初期値 owner=1 なので 1 周目は FW が 0 を書く)。
+ * 処理の途中でも MLX5_EQ_CI_UPDATE_EACH 個ごとに CI を書き戻す。
+ *
+ * 引数:
+ *   dev - 対象 HCA
+ * 戻り値:
+ *   読んだ EQE の数
+ * コール元:
+ *   app_eq_job_step()(main.c、core0 の監視ジョブ)、`eqstat`
+ * ===============================================================*/
+unsigned mlx5_eq_poll(mlx5_dev_t *dev)
+{
+    if (!dev->hca_enabled || dev->eq_buf_cpu == 0 || dev->eq_mask == 0) return 0;
+    volatile const uint8_t *buf = (volatile const uint8_t *)(uintptr_t)dev->eq_buf_cpu;
+    unsigned n = 0;
+    while (n < MLX5_EQ_POLL_BUDGET) {
+        volatile const uint8_t *e = buf + (dev->eq_cc & (MLX5_EQ_NUM_ENTRIES - 1u)) * MLX5_EQE_SIZE;
+        const uint8_t want = (dev->eq_cc & MLX5_EQ_NUM_ENTRIES) ? 1u : 0u;
+        if ((e[MLX5_EQE_SIZE - 1u] & 1u) != want) break;
+        __asm__ volatile("" ::: "memory");   /* owner を見てから中身を読む(x86 は load どうしを入れ替えない)*/
+        uint8_t eqe[MLX5_EQE_SIZE];
+        for (unsigned i = 0; i < MLX5_EQE_SIZE; i++) eqe[i] = e[i];
+        dev->eq_cc++;
+        n++;
+        mlx5_eq_handle(dev, eqe);
+        if ((n % MLX5_EQ_CI_UPDATE_EACH) == 0u) mlx5_eq_update_ci(dev);
+    }
+    if (n % MLX5_EQ_CI_UPDATE_EACH) mlx5_eq_update_ci(dev);
+    mlx5_eq_stat_t *st = &s_eq_stat[dev->pf_index & 1u];
+    if (st->page_pend_events) {
+        if (g_mlx5_eq_answer_pages) mlx5_eq_answer_pages(dev, st);
+        else { st->page_superseded += st->page_pend_events; st->page_pend_events = 0; }
+    }
+    return n;
+}
+
+/*=================================================================
+ * `eqstat` の表示。
+ * ===============================================================*/
+void mlx5_eq_stat_dump(const mlx5_dev_t *dev, const char *label, int clear)
+{
+    mlx5_eq_stat_t *st = &s_eq_stat[dev->pf_index & 1u];
+    uart_printf("%s: eqn=%u 購読=0x%llx 読んだ EQE=%u(consumer counter %u) リンク=%s(変化 %u 回)\n",
+                label, dev->eqn, (unsigned long long)dev->eq_mask, st->total, dev->eq_cc,
+                st->link_up < 0 ? "未通知" : st->link_up ? "ACTIVE" : "DOWN", st->link_gen);
+    for (unsigned t = 0; t < 64u; t++) {
+        if (st->by_type[t]) uart_printf("  %-18s %u\n", mlx5_evt_name((uint8_t)t), st->by_type[t]);
+    }
+    if (st->unknown) uart_printf("  (種別 >= 64)        %u\n", st->unknown);
+    if (st->page_give_ok || st->page_give_fail || st->page_reclaim_req || st->page_superseded)
+        uart_printf("  ページ要求: GIVE %u 回 / %u ページ、CANT_GIVE %u、返却の申し出 %u、出し直しで飛ばした %u"
+                    "(FW に渡したページ 計 %u / %u)\n",
+                    st->page_give_ok, st->page_give_pages, st->page_cant_give, st->page_reclaim_req,
+                    st->page_superseded, dev->fw_pages_used, (unsigned)MLX5_MAX_FW_PAGES);
+    const uint32_t cnt = st->log_head < MLX5_EQ_LOG_DEPTH ? st->log_head : MLX5_EQ_LOG_DEPTH;
+    const uint64_t now = timer_now();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const mlx5_eq_log_t *lg = &st->log[(st->log_head - cnt + i) % MLX5_EQ_LOG_DEPTH];
+        uart_printf("  %6llu ms 前  %-18s sub=%u aux=%u num=%u\n",
+                    (unsigned long long)((now - lg->at_ns) / 1000000u), mlx5_evt_name(lg->type),
+                    lg->sub_type, lg->aux, lg->num);
+    }
+    if (clear) {
+        const uint32_t gen = st->link_gen;
+        const int up = st->link_up;
+        memset(st, 0, sizeof(*st));
+        st->link_gen = gen;   /* リンクの状態と通番は残す(R4 が変化を見る)*/
+        st->link_up = up;
+    }
+}
+
+uint32_t mlx5_eq_link_state(unsigned pf, int *up)
+{
+    const mlx5_eq_stat_t *st = &s_eq_stat[pf & 1u];
+    if (up) *up = st->link_up;
+    return st->link_gen;
 }
 
 #define MLX5_CMD_OP_ALLOC_PD    0x800u

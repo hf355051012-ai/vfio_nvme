@@ -151,8 +151,11 @@ typedef struct {
     uint64_t bar0_base;     // このPFのBAR0 CPUアドレス
     uint8_t  pf_index;      // 0=PF0 / 1=PF1(旧 dma_base の PF 判別用途を置換)
     uint32_t fw_pages_used; // MANAGE_PAGES(GIVE)で既に譲渡したページ数(PFごとに独立)
+    uint8_t  hca_enabled;   // ENABLE_HCA が通り、まだ TEARDOWN_HCA していない(終了時に止めるかの判定)
     uint32_t uarn;
     uint32_t eqn;
+    uint32_t eq_cc;         // EQ の consumer counter(読んだ EQE の数)。CREATE_EQ で 0 に戻す
+    uint64_t eq_mask;       // CREATE_EQ の event_bitmask[0](購読しているイベントの種別)
     uint32_t pdn;
     uint32_t mkey;
     mlx5_rxq_t rxq[MLX5_NUM_RXQ];  // RX キュー配列(旧 cqn/rqn/tirn/rq_*_cpu を集約)
@@ -213,7 +216,24 @@ extern int g_mlx5_skip_fte_experiment;
 
 int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only);
 
+/* 終了時に FW を止める(TEARDOWN_HCA。この後は FW にコマンドを出さない)。この後に呼び出し側が
+ * bus master を落とせば、NIC はプロセスのメモリへ DMA しない。PLAN_recovery.md の R1。 */
+int mlx5_hca_shutdown(mlx5_dev_t *dev, const char *label);
+
 int mlx5_recover_sq(mlx5_dev_t *dev, unsigned q);
+
+/* EQ を読む(PLAN_recovery.md の R2)。読んだ EQE の数を返す。**core0 からだけ呼ぶ**
+ * (consumer counter をロック無しで進める)。ページ要求には MANAGE_PAGES で答える。 */
+unsigned mlx5_eq_poll(mlx5_dev_t *dev);
+/* CREATE_EQ の event_bitmask に掛ける AND(既定は全部)。0 にすると何も購読しない(陰性対照)。 */
+extern uint64_t g_mlx5_eq_mask_and;
+/* 0 = ページ要求に答えない(試験用、環境変数 VFIO_NVME_EQPAGES=0)。 */
+extern int g_mlx5_eq_answer_pages;
+/* EQ のイベントの統計を表示する(`eqstat`)。clear=1 で表示の後に 0 へ戻す。 */
+void mlx5_eq_stat_dump(const mlx5_dev_t *dev, const char *label, int clear);
+/* PORT_CHANGE で知ったリンクの状態。up: 1=ACTIVE / 0=DOWN / -1=まだイベントが来ていない。
+ * 戻り値はリンクの変化の通番(変化のたびに +1。R4 が「変わったか」を見る)。 */
+uint32_t mlx5_eq_link_state(unsigned pf, int *up);
 
 void mlx5_monitor_dump_saved(void);
 
