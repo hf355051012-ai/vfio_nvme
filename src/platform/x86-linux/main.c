@@ -148,6 +148,7 @@ static void smp_selftest(void)
 }
 
 static mlx5_dev_t s_dev0, s_dev1; /* 大きい構造体なので static */
+static void app_link_stat(const char *a);   /* `linkstat`(R4)*/
 
 /*=================================================================
  * VFIO スロットの PF を掴んで ConnectX を bring-up する。Bus Master を
@@ -7466,6 +7467,23 @@ static void shell_dispatch(char *line, int s0, int s1)
          * 鍵は Linux の `nvme gen-tls-key` で作ったもの(--hmac=2 なら SHA-384 =
          * TLS_AES_256_GCM_SHA384)。cnsa = SHA-384 の PSK + ML-KEM-1024 だけを受ける(CNSA 2.0)。 */
         nvmet_tls_shell(line + 8);
+    } else if (strncmp(line, "rdmaacktmo", 10) == 0) {
+        /* rdmaacktmo [N] -- RC QP の ack timeout(4.096 us x 2^N、次に RTS にする QP から効く)*/
+        const char *a = line + 10;
+        while (*a == ' ') a++;
+        if (*a >= '0' && *a <= '9') {
+            unsigned v = (unsigned)strtoul(a, NULL, 10);
+            if (v >= 1u && v <= 31u) g_mlx5_ack_timeout = (uint8_t)v;
+        }
+        const unsigned t = g_mlx5_ack_timeout;
+        uart_printf("rdmaacktmo: %u(1 回 %llu us、再送 7 回で約 %llu ms)\n", t,
+                    (unsigned long long)((4096ull << t) / 1000ull),
+                    (unsigned long long)((4096ull << t) * 8ull / 1000000ull));
+    } else if (strncmp(line, "linkstat", 8) == 0) {
+        /* linkstat [clear]           -- リンクの上下の数と、上がったときの知らせ直し(PLAN_recovery.md の R4)
+         * linkstat relearn on|off    -- 上がったときの知らせ直しを止める(陰性対照)
+         * linkstat now               -- 試験用: 上下を待たずに PF1 で知らせ直しを 1 回走らせる */
+        app_link_stat(line + 8);
     } else if (strncmp(line, "eqstat", 6) == 0) {
         /* eqstat [clear] -- EQ で受けた非同期イベント(リンクの上下・ページ要求・QP / CQ のエラー・温度)
          * の数と直近 16 件。PLAN_recovery.md の R2 */
@@ -8958,6 +8976,145 @@ static void fatal_signal(int sig)
 }
 
 /*=================================================================
+ * **リンクの上下**(PLAN_recovery.md の R4)。core0 の監視ジョブが EQ の
+ * PORT_CHANGE(R2 の mlx5_eq_link_state() の通番)を見て、保険として 1 秒ごとに
+ * PAOS の oper_status も読む。
+ *
+ *  - 下がったとき: **何も畳まない**(TCP は RTO / Keepalive、NVMe は KATO、RDMA は
+ *    QP のリトライ超過がそれぞれ時間で判断する。Linux と同じ)。送信も止めず、
+ *    NIC に捨てさせる。記録だけする。
+ *  - 上がったとき: そのインターフェースの受信を見るコアで net_link_up() を 1 回走らせる
+ *    (ARP Probe + Announcement、DAD、非要請 NA、MLD Report、近隣キャッシュを STALE に)。
+ *    受信を回す処理なので core0 の監視ジョブの中では行わない。
+ *
+ * `linkstat relearn off` で上がったときの処理を止める(陰性対照)。
+ * ===============================================================*/
+#define APP_LINK_OPER_POLL_MS 1000u
+typedef struct {
+    int      up;              /* 1=UP / 0=DOWN / -1=未確認 */
+    uint32_t gen;             /* 最後に見た PORT_CHANGE の通番 */
+    uint32_t ups, downs;      /* 数えた上がり / 下がり */
+    uint32_t by_paos;         /* そのうち PAOS の読み取りで気付いた数(EQ の取りこぼし)*/
+    uint32_t relearns, relearn_skipped, relearn_conflicts;
+    uint64_t down_at, up_at;  /* ns */
+    uint64_t last_down_ms;    /* 直近の下がっていた時間 */
+    uint64_t relearn_ms;      /* 直近の net_link_up() にかかった時間 */
+    shell_oncore_t oc;
+    int      oc_busy;
+} app_link_t;
+static app_link_t s_link[2] = { { .up = -1 }, { .up = -1 } };
+static volatile int s_link_relearn = 1;
+
+static void app_link_relearn_fn(void *arg)
+{
+    const unsigned pf = (unsigned)(uintptr_t)arg;
+    netif_t *ni = netif_find(pf ? "mlx5-pf1" : "mlx5-pf0");
+    if (!ni) return;
+    const uint64_t t0 = timer_now();
+    if (net_link_up(ni) != 0) s_link[pf].relearn_conflicts++;
+    s_link[pf].relearn_ms = (timer_now() - t0) / 1000000u;
+    s_link[pf].relearns++;
+    /* RoCE の GID 表と vport の roce_en はリンクの上下では消えない見込み。読み戻して残す。 */
+    mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+    uint8_t gid[16], mac[6], l3 = 0, ver = 0;
+    mlx5_dump_nic_vport_context(dev, "リンクが上がった後");
+    if (mlx5_query_roce_address(dev, 0, 0, gid, mac, &l3, &ver) == 0) {
+        uart_printf("[link] PF%u: GID[0] = ...%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x l3=%u ver=%u\n",
+                    pf, gid[12], gid[13], gid[14], gid[15],
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], l3, ver);
+    }
+}
+
+static void app_link_change(unsigned pf, int up, int by_paos)
+{
+    app_link_t *L = &s_link[pf];
+    const uint64_t now = timer_now();
+    const int was = L->up;
+    L->up = up;
+    if (was < 0 || was == up) return;   /* 最初の確認、または同じ状態の重ね */
+    if (by_paos) L->by_paos++;
+    if (!up) {
+        L->downs++;
+        L->down_at = now;
+        uart_printf("[link] PF%u: リンクが下がった(%s)-- 何も畳まず、上がるのを待つ\n",
+                    pf, by_paos ? "PAOS で気付いた" : "PORT_CHANGE");
+        return;
+    }
+    L->ups++;
+    L->up_at = now;
+    L->last_down_ms = L->down_at ? (now - L->down_at) / 1000000u : 0u;
+    uart_printf("[link] PF%u: リンクが上がった(%s、%llu ms 下がっていた)\n",
+                pf, by_paos ? "PAOS で気付いた" : "PORT_CHANGE", (unsigned long long)L->last_down_ms);
+    if (!s_link_relearn) return;
+    if (L->oc_busy && !__atomic_load_n(&L->oc.done, __ATOMIC_ACQUIRE)) {
+        L->relearn_skipped++;   /* 前の分がまだ走っている(すぐ上下を繰り返した)*/
+        return;
+    }
+    netif_t *ni = netif_find(pf ? "mlx5-pf1" : "mlx5-pf0");
+    if (!ni) return;
+    /* RSS のときは core1..N が受信を見る(core0 は持たない)。ARP 等は RQ0 = core1 に来る。 */
+    const unsigned core = g_net_mt_cores > 1u ? 1u : ni->owner_core;
+    L->oc_busy = (shell_oncore_start(&L->oc, core, app_link_relearn_fn, (void *)(uintptr_t)pf) == 0);
+}
+
+static void app_link_watch(uint64_t now)
+{
+    static uint64_t s_last_paos;
+    for (unsigned pf = 0; pf < 2u; pf++) {
+        int up = -1;
+        const uint32_t gen = mlx5_eq_link_state(pf, &up);
+        if (gen != s_link[pf].gen) {
+            s_link[pf].gen = gen;
+            if (up >= 0) app_link_change(pf, up, 0);
+        }
+    }
+    if (s_last_paos == 0 || now - s_last_paos >= (uint64_t)APP_LINK_OPER_POLL_MS * 1000000u) {
+        s_last_paos = now;
+        for (unsigned pf = 0; pf < 2u; pf++) {
+            const int up = mlx5_port_oper_up(pf ? &s_dev1 : &s_dev0);
+            if (up >= 0 && up != s_link[pf].up) app_link_change(pf, up, s_link[pf].up >= 0);
+        }
+    }
+}
+
+static void app_link_stat(const char *a)
+{
+    while (*a == ' ') a++;
+    if (strncmp(a, "relearn", 7) == 0) {
+        a += 7;
+        while (*a == ' ') a++;
+        if (strncmp(a, "on", 2) == 0) s_link_relearn = 1;
+        else if (strncmp(a, "off", 3) == 0) s_link_relearn = 0;
+        uart_printf("linkstat: 上がったときの知らせ直し = %s\n", s_link_relearn ? "on" : "off(陰性対照)");
+        return;
+    }
+    if (strncmp(a, "now", 3) == 0) {
+        /* 試験用: リンクの上下を待たずに知らせ直しを 1 回走らせる(PF1)。 */
+        app_link_t *L = &s_link[1];
+        s_link_relearn = 1;
+        L->up = 0;
+        L->down_at = timer_now();
+        app_link_change(1, 1, 0);
+        return;
+    }
+    const int clear = strncmp(a, "clear", 5) == 0;
+    uart_printf("linkstat: 上がったときの知らせ直し = %s\n", s_link_relearn ? "on" : "off(陰性対照)");
+    for (unsigned pf = 0; pf < 2u; pf++) {
+        app_link_t *L = &s_link[pf];
+        uart_printf("  PF%u: %s 下がった %u 回 / 上がった %u 回(PAOS で気付いた %u)直近の断 %llu ms、"
+                    "知らせ直し %u 回(衝突 %u、重なって飛ばした %u、直近 %llu ms)\n",
+                    pf, L->up < 0 ? "未確認" : L->up ? "UP" : "DOWN", L->downs, L->ups, L->by_paos,
+                    (unsigned long long)L->last_down_ms, L->relearns, L->relearn_conflicts,
+                    L->relearn_skipped, (unsigned long long)L->relearn_ms);
+        if (clear) {
+            L->downs = L->ups = L->by_paos = 0;
+            L->relearns = L->relearn_conflicts = L->relearn_skipped = 0;
+            L->last_down_ms = L->relearn_ms = 0;
+        }
+    }
+}
+
+/*=================================================================
  * **core0 の監視ジョブ**(PLAN_recovery.md の R2)。10 ms ごとに両 PF の EQ を読む。
  * 普段は眠っていて、スケジューラの様子見(JOB_IDLE_TICK_DIVISOR 回に 1 回)で起きたときに
  * 時刻だけ見る。ほかのコアの tick には何も足さない(core0 に pin してあるので、
@@ -8972,6 +9129,7 @@ static job_result_t app_eq_job_step(job_t *self)
         s_last = now;
         (void)mlx5_eq_poll(&s_dev0);
         (void)mlx5_eq_poll(&s_dev1);
+        app_link_watch(now);
     }
     job_park(self, NULL, NULL);
     return JOB_WAITING;

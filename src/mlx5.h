@@ -243,6 +243,10 @@ void mlx5_eq_stat_dump(const mlx5_dev_t *dev, const char *label, int clear);
 /* PORT_CHANGE で知ったリンクの状態。up: 1=ACTIVE / 0=DOWN / -1=まだイベントが来ていない。
  * 戻り値はリンクの変化の通番(変化のたびに +1。R4 が「変わったか」を見る)。 */
 uint32_t mlx5_eq_link_state(unsigned pf, int *up);
+/* ポートの oper_status(PAOS)。1=UP、0=DOWN、-1=読めない(R4 の保険の監視)。 */
+int mlx5_port_oper_up(mlx5_dev_t *dev);
+/* RC QP の ack timeout(4.096 us x 2^N)。`rdmaacktmo`。 */
+extern volatile uint8_t g_mlx5_ack_timeout;
 
 void mlx5_monitor_dump_saved(void);
 

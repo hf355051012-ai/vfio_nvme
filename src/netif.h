@@ -558,6 +558,12 @@ int net_resolve_mac(const netaddr_t *dst, uint8_t out_mac[ETH_ALEN]);
  * 要求は「検出して警告する」までを満たし、停止の判断は運用に委ねる。 */
 int net_dup_addr_detect(netif_t *ctx);
 
+/* リンクが上がったときにアドレスを確かめ直して知らせ直す(R4: MLD Report、ARP Probe +
+ * Announcement、DAD、非要請 NA、近隣キャッシュを STALE に)。受信を回すので、そのインター
+ * フェースの受信を見るコアのジョブから呼ぶ。0=衝突なし、-1=衝突あり。 */
+int net_link_up(netif_t *ni);
+unsigned net_neigh_mark_stale(netif_t *ni);
+
 static inline uint32_t net_active_ip(void)
 {
     return g_active_ctx ? g_active_ctx->ip : 0u;

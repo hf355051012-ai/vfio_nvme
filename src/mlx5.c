@@ -2790,6 +2790,22 @@ static int mlx5_query_port_oper_status(mlx5_dev_t *dev, uint8_t *out_oper_status
     return 0;
 }
 
+/*=================================================================
+ * ポートの oper_status(PAOS)を読む。リンクの監視(R4)の保険で、EQ の
+ * PORT_CHANGE を取りこぼしても 1 秒ごとにこれで追いつく。
+ *
+ * 戻り値:
+ *   1=UP、0=DOWN(それ以外の値も含む)、-1=読めない
+ * コール元:
+ *   main.c の app_link_watch()
+ * ===============================================================*/
+int mlx5_port_oper_up(mlx5_dev_t *dev)
+{
+    uint8_t oper = 0xFFu;
+    if (mlx5_query_port_oper_status(dev, &oper) != 0) return -1;
+    return oper == 1u ? 1 : 0;
+}
+
 #define MLX5_REG_PMTU 0x5003u
 
 /*=================================================================
@@ -3030,6 +3046,13 @@ int mlx5_query_roce_address(mlx5_dev_t *dev, uint32_t index, uint8_t port_num,
 
 #define MLX5_QPC_BYTES 232u // struct mlx5_ifc_qpc_bits全体、上記コメント参照
 
+/* RC QP の ack timeout(4.096 us x 2^N。再送はこれの retry_count = 7 回まで)。
+ * Linux の RoCE は rdma_cm のパケット寿命 16 + 1 = 17(0.54 秒、7 回で約 4 秒)。
+ * 14(67 ms、約 0.5 秒)だとリンクが 0.5 秒落ちただけで QP がリトライ超過で ERR になり、
+ * 相手が繋ぎ直す(4 秒の断で再現。17 なら繋ぎ直さない)。既定は Linux と同じ 17。
+ * `rdmaacktmo [N]` で変えられる(次に RTS にする QP から効く)。 */
+volatile uint8_t g_mlx5_ack_timeout = 17u;
+
 /*=================================================================
  * QPC の primary_address_path(44 バイト)へ RoCEv2 のアドレス情報
  * (相手 GID/MAC、UDP sport、hop limit、vhca_port_num)を書く。
@@ -3048,7 +3071,7 @@ static void mlx5_ads_fill_roce(uint8_t *ads /* qpc+24を指す、44バイト */,
                                 uint16_t udp_sport, int full, int set_ack_timeout) {
     ads[37] = 1; // vhca_port_num(常に設定)
     if (set_ack_timeout) {
-        ads[8] = (uint8_t)(14u << 3); // ack_timeout(pos0-4、mask0xF8)=14
+        ads[8] = (uint8_t)((g_mlx5_ack_timeout & 0x1Fu) << 3); // ack_timeout(pos0-4、mask0xF8)
     }
     if (!full) {
         return;

@@ -900,6 +900,80 @@ int net_dup_addr_detect(netif_t *ctx)
     return conflict ? -1 : 0;
 }
 
+/*=================================================================
+ * 近隣キャッシュ(ARP / NDP)の有効なエントリを全部 STALE にする(R4)。
+ * **消さない**: MAC は返し続け、次に使われたときに NUD の DELAY -> 確認要求で
+ * 確かめ直す(RFC 4861 7.3。Linux もリンクが上がったときは消さない)。
+ * 失効時刻を今にし、probe_at = 0(「失効後まだ使われていない」の印)に戻す。
+ *
+ * 引数:
+ *   ni - 対象インターフェース
+ * 戻り値:
+ *   STALE にしたエントリの数
+ * コール元:
+ *   net_link_up()
+ * ===============================================================*/
+unsigned net_neigh_mark_stale(netif_t *ni)
+{
+    if (!ni) return 0;
+    const uint64_t now = timer_now();
+    unsigned n = 0;
+    for (unsigned i = 0; i < ARP_CACHE_SIZE; i++) {
+        arp_cache_entry_t *e = &ni->arp_cache[i];
+        if (!e->valid || (int64_t)(now - e->expires_at) >= 0) continue;
+        e->expires_at = now;
+        e->probe_at   = 0;
+        e->probes     = 0;
+        n++;
+    }
+    for (unsigned i = 0; i < NDP_CACHE_SIZE; i++) {
+        ndp_cache_entry_t *e = &ni->ndp_cache[i];
+        if (!e->valid || (int64_t)(now - e->expires_at) >= 0) continue;
+        e->expires_at = now;
+        e->probe_at   = 0;
+        e->probes     = 0;
+        n++;
+    }
+    return n;
+}
+
+/*=================================================================
+ * リンクが上がったときに、そのインターフェースのアドレスを確かめ直して
+ * リンクへ知らせ直す(R4、PLAN_recovery.md 5 章)。リンクが落ちている間に
+ * 別のスイッチへ挿し直されたかもしれないので:
+ *
+ *  1. MLD の非要請 Report(ipv6_link_up() の先頭。DAD の NS より先)
+ *  2. IPv4 の ARP Probe -> Announcement(= Gratuitous ARP、RFC 5227 2.3)と、
+ *     IPv6 リンクローカルの DAD(net_dup_addr_detect())
+ *  3. グローバルアドレスの DAD と非要請 NA(ipv6_link_up())
+ *  4. 近隣キャッシュを STALE にする(消さない)
+ *
+ * PMTU の学習値は残す(経路の性質で、リンクの上下では変わらない見込み)。
+ * 受信を回すので**受信処理の中からは呼ばない**。そのインターフェースの受信を
+ * 見るコアのジョブから呼ぶ(main.c のリンクの監視)。
+ *
+ * 引数:
+ *   ni - 対象インターフェース
+ * 戻り値:
+ *   0=衝突なし、-1=いずれかのアドレスで衝突を検出した
+ * コール元:
+ *   main.c の app_link_relearn_fn()
+ * ===============================================================*/
+int net_link_up(netif_t *ni)
+{
+    if (!ni) return -1;
+    netif_t *prev = g_active_ctx;
+    netif_activate(ni);
+    ipv6_mld_report_all(ni);
+    int rc = net_dup_addr_detect(ni);
+    int na = ipv6_link_up(ni);
+    unsigned st = net_neigh_mark_stale(ni);
+    uart_printf("[link] %s: アドレスを知らせ直しました(衝突=%s、非要請 NA %d 個、近隣キャッシュ %u 個を STALE に)\n",
+                ni->name ? ni->name : "?", rc ? "あり" : "なし", na, st);
+    netif_activate(prev);
+    return rc;
+}
+
 #define NET_POLL_BATCH_MAX 64u
 
 /* [計数] 受信の周回(`rxstat`)。コアごとに 1 つ(他のコアと行を共有しない)。

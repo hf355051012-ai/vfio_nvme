@@ -12,6 +12,7 @@
 #include "pmtu.h"
 #include "ipfrag.h"
 #include "crypto.h"
+#include "arp.h"
 
 #define ICMPV6_OFF_TYPE     0u
 #define ICMPV6_OFF_CODE     1u
@@ -3064,6 +3065,112 @@ void ipv6_timer_tick(void)
     netif_activate(prev);
     s_timer_pending = more;
     __atomic_clear(&s_timer_lock, __ATOMIC_RELEASE);
+}
+
+/*=================================================================
+ * 非要請の Neighbor Advertisement を全ノード(ff02::1)へ 1 個送る(RFC 4861 7.2.6)。
+ * Override を立て、Solicited は立てない。送信元は広告するアドレス自身
+ * (Linux の ndisc_send_unsol_na() と同じ)。
+ *
+ * 引数:
+ *   target - 広告する自分のアドレス
+ * 戻り値:
+ *   0=送信完了、-1=失敗
+ * コール元:
+ *   ipv6_link_up()
+ * ===============================================================*/
+static int ndp_send_unsol_na(const uint8_t target[IPV6_ADDR_LEN])
+{
+    unsigned core = smp_core_index();
+    if (core >= SMP_MAX_CORES) core = 0;
+    static uint8_t na_buf[SMP_MAX_CORES][8u + NDP_BODY_LEN + 8u];
+    uint8_t *na = na_buf[core];
+    for (unsigned i = 0; i < 8u + NDP_BODY_LEN + 8u; i++) na[i] = 0;
+    na[ICMPV6_OFF_TYPE] = ICMPV6_TYPE_NA;
+    na[NDP_OFF_FLAGS] = 0x20u;   /* O=1(相手の表を上書きさせる)、S=0 */
+    for (unsigned i = 0; i < IPV6_ADDR_LEN; i++) na[8u + NDP_OFF_TARGET + i] = target[i];
+    uint8_t self_mac[ETH_ALEN];
+    eth_get_mac(self_mac);
+    na[8u + NDP_BODY_LEN + 0] = NDP_OPT_TGT_LLADDR;
+    na[8u + NDP_BODY_LEN + 1] = 1u;
+    for (unsigned i = 0; i < ETH_ALEN; i++) na[8u + NDP_BODY_LEN + 2u + i] = self_mac[i];
+    const uint8_t all_nodes_mac[ETH_ALEN] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t all_nodes[IPV6_ADDR_LEN];
+    for (unsigned i = 0; i < IPV6_ADDR_LEN; i++) all_nodes[i] = 0;
+    all_nodes[0] = 0xFF; all_nodes[1] = 0x02; all_nodes[15] = 0x01;
+    return ipv6_send_icmpv6_from(target, all_nodes, all_nodes_mac, na,
+                                 (uint16_t)(8u + NDP_BODY_LEN + 8u));
+}
+
+/*=================================================================
+ * リンクが上がったときの IPv6 の仕事(R4)。リンクが変わった(別のスイッチへ
+ * 挿し直された)かもしれないので、使っているアドレスを確かめ直して知らせ直す。
+ *
+ *  1. MLD の非要請 Report は呼び出し側(net_link_up())が DAD の NS より先に送る
+ *     (RFC 3810 6.1、RFC 4862 5.4.2)。
+ *  2. グローバルアドレスの DAD のやり直し(RFC 4862 5.4)。SLAAC のアドレスは
+ *     TENTATIVE に戻して受信ハンドラと ipv6_timer_tick() に判定させる(衝突したら
+ *     使わない)。手動のアドレスは ipv6_dad() で確かめて警告だけ出す(リンク
+ *     ローカルと同じく「検出しても使い続ける」)。リンクローカルの DAD は
+ *     呼び出し側の net_dup_addr_detect() が行う。
+ *  3. DAD の済んでいるアドレス(リンクローカルを含む)の非要請 NA(Override)。
+ *
+ * 受信を回す(ipv6_dad())ので、**受信処理の中からは呼ばない**。そのインター
+ * フェースの受信を見るコアのジョブから呼ぶ。
+ *
+ * 引数:
+ *   ni - 対象インターフェース
+ * 戻り値:
+ *   送った NA の数
+ * コール元:
+ *   net_link_up()
+ * ===============================================================*/
+int ipv6_link_up(netif_t *ni)
+{
+    if (!ni) return 0;
+    netif_t *prev = g_active_ctx;
+    netif_activate(ni);
+
+    int armed = 0;
+    for (unsigned k = 0; k < a6_count(ni); k++) {
+        a6slot_t s;
+        if (!a6_slot(ni, k, &s)) break;
+        if (!s.set) continue;
+        if (s.from_ra) {
+            *s.dad       = NETIF_DAD_TENTATIVE;
+            *s.dad_until = timer_now() + (uint64_t)IPV6_SLAAC_DAD_MS * 1000000ull;
+            ndp_send_dad_ns(s.addr);
+            armed = 1;
+        } else {
+            uint8_t a[IPV6_ADDR_LEN], mac[ETH_ALEN];
+            for (unsigned i = 0; i < IPV6_ADDR_LEN; i++) a[i] = s.addr[i];
+            if (ipv6_dad(a, ARP_PROBE_NUM, ARP_PROBE_INTERVAL_MS, mac) == 1) {
+                for (unsigned i = 0; i < ETH_ALEN; i++) ni->dup_mac6[i] = mac[i];
+                uart_printf("[!!] %s: IPv6 アドレス ...%02x%02x:%02x%02x は既に "
+                            "%02x:%02x:%02x:%02x:%02x:%02x が使用しています(リンクが上がった後の DAD)\n",
+                            ni->name ? ni->name : "?", a[12], a[13], a[14], a[15],
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            }
+            netif_activate(ni);
+        }
+    }
+    if (armed) ipv6_timer_arm(ni);
+
+    int sent = 0;
+    if (ni->dad_state != NETIF_DAD_CONFLICT) {
+        uint8_t ll[IPV6_ADDR_LEN];
+        ipv6_link_local_addr(ll);
+        if (ndp_send_unsol_na(ll) == 0) sent++;
+    }
+    for (unsigned k = 0; k < a6_count(ni); k++) {
+        a6slot_t s;
+        if (!a6_slot(ni, k, &s)) break;
+        if (!s.set || s.from_ra) continue;   /* SLAAC のものは DAD の判定が済んでから使う */
+        if (ndp_send_unsol_na(s.addr) == 0) sent++;
+    }
+
+    if (prev) netif_activate(prev);
+    return sent;
 }
 
 /*=================================================================

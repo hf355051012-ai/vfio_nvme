@@ -148,7 +148,9 @@ static void rdma_cm_build_req(rdma_cm_ctx_t *ctx) {
     }
     // PRIMARY_FLOW_LABEL(p88-90上位nibble)/PACKET_RATE/TRAFFIC_CLASS: 0のまま。
     p[93] = 64; // PRIMARY_HOP_LIMIT
-    p[95] = (uint8_t)(14u << 3); // PRIMARY_LOCAL_ACK_TIMEOUT(pos0-4)=14
+    /* PRIMARY_LOCAL_ACK_TIMEOUT(pos0-4)。相手(Linux の受動側)はここからパケット寿命を出して
+     * 自分の QP の ack timeout を決めるので、自分の QP と同じ値(g_mlx5_ack_timeout、既定 17)。 */
+    p[95] = (uint8_t)((g_mlx5_ack_timeout & 0x1Fu) << 3);
 
     // PRIVATE_DATA(p[140..231]、92バイト) = cma_hdr(36B)+nvme_rdma_cm_req(32B)+padding(24B)。
     volatile uint8_t *priv = &p[140];

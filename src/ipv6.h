@@ -291,6 +291,10 @@ unsigned ipv6_mcast_groups(netif_t *ni, uint8_t out[][IPV6_ADDR_LEN], unsigned m
  * 戻り値: 送った Report の数、-1=失敗。 */
 int ipv6_mld_report_all(netif_t *ni);
 
+/* リンクが上がったときの IPv6 の仕事(R4): グローバルアドレスの DAD のやり直し、非要請 NA(Override)。受信を回すので受信処理の中からは呼ばない。
+ * 戻り値: 送った NA の数。 */
+int ipv6_link_up(netif_t *ni);
+
 /* 1 グループの離脱を通知する(v1=Done、v2=CHANGE_TO_INCLUDE)。 */
 int ipv6_mld_leave(const uint8_t group[IPV6_ADDR_LEN]);
 
