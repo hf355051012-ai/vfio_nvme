@@ -361,9 +361,9 @@ uint16_t nvmet_auth_receive(nvmet_auth_sess_t *s, uint32_t cdw10, uint32_t cdw11
         const size_t dhlen = s->dhgid ? crypto_ffdhe_len(s->dhgid) : 0u;
         if (al < 16u + hl + dhlen) return NVMET_AUTH_SC_INVALID_FIELD;
         do {
-            crypto_random(&s->s1, sizeof(s->s1));
+            if (crypto_random(&s->s1, sizeof(s->s1)) != 0) return NVMET_AUTH_SC_INTERNAL;
         } while (s->s1 == 0);   /* 0 は「双方向でない」の意味に使われるので避ける */
-        crypto_random(s->c1, hl);
+        if (crypto_random(s->c1, hl) != 0) return NVMET_AUTH_SC_INTERNAL;   /* 乱数を取れない */
         out[0] = AUTH_TYPE_DHCHAP;
         out[1] = MSG_CHALLENGE;
         wr16le(out + 4, s->tid);

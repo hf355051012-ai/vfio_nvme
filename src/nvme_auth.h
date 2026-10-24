@@ -92,7 +92,7 @@ typedef struct {
 
 /* AUTH_Negotiate を作る(ハッシュ 3 種、DH 群は NULL と ffdhe 全部を候補に挙げる。
  * Linux のホストと同じ)。戻り値は長さ。 */
-uint32_t nvme_auth_host_negotiate(nvme_auth_host_t *h, uint8_t *out);
+uint32_t nvme_auth_host_negotiate(nvme_auth_host_t *h, uint8_t *out);   /* 0 = 乱数を取れない */
 /* Challenge を読んで Reply を作る。戻り値は Reply の長さ、0 = Challenge が不正
  * (相手が Failure1 を返してきた場合も 0。*why に理由)。 */
 uint32_t nvme_auth_host_reply(nvme_auth_host_t *h, const uint8_t *in, uint32_t inlen,

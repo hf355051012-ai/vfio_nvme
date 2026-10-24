@@ -21,6 +21,7 @@
 #define NVMET_AUTH_SC_AUTH_REQUIRED  0x8322u   /* SCT=1 SC=0x91 Authentication Required + DNR */
 #define NVMET_AUTH_SC_INVALID_HOST   0x8308u   /* SCT=1 SC=0x84 Connect Invalid Host + DNR */
 #define NVMET_AUTH_SC_INVALID_FIELD  0x8004u   /* SC=0x02 Invalid Field in Command + DNR */
+#define NVMET_AUTH_SC_INTERNAL       0x000Cu   /* SC=0x06 Internal Error(DNR なし = やり直してよい)*/
 
 /* Connect の応答(dw0)に立てる「認証が要る」(NVME_CONNECT_AUTHREQ_ATR)。 */
 #define NVMET_AUTH_CONNECT_ATR       (1u << 17)

@@ -507,7 +507,10 @@ static int seal_sk(wbuf_t *w, const ike_peer_t *p, int as_initiator, uint8_t fir
     const uint32_t ctlen = ilen + 1u;   /* パディング 0 + Pad Length 1 */
     if (w->len + 8u + ctlen + 16u > w->cap) return -1;
     uint8_t *iv = w->b + w->len;
-    crypto_random(iv, 8);
+    if (crypto_random(iv, 8) != 0) {   /* IV を重ねると GCM の鍵が漏れるので、取れなければ送らない */
+        uart_printf("[ike] 乱数を取れない(IV)。送らない\n");
+        return -1;
+    }
     uint8_t *ct = iv + 8;
     if (ilen) memcpy(ct, inner, ilen);
     ct[ilen] = 0;
@@ -804,7 +807,10 @@ static uint32_t alloc_spi_in(const ike_peer_t *p)
 {
     for (;;) {
         uint32_t spi;
-        crypto_random(&spi, 4);
+        if (crypto_random(&spi, 4) != 0) {
+            uart_printf("[ike] 乱数を取れない(SPI)\n");
+            return 0;   /* 0 は予約(RFC 4303 2.1)なので「選べなかった」の印にする */
+        }
         spi |= 0x100u;   /* 1〜255 は予約(RFC 4303 2.1)*/
         int clash = ipsec_spi_in_used(spi, p->peer);
         for (unsigned i = 0; i < IKE_PEERS && !clash; i++) {
@@ -881,7 +887,7 @@ static void send_delete_nowait(ike_peer_t *p)
     put8(&iw, PROTO_IKE); put8(&iw, 0); put16(&iw, 0);
     pl_end(&iw, h);
     hdr_init(&w, out, sizeof(out), p, EX_INFORMATIONAL, p->initiator ? F_INITIATOR : 0, p->my_msgid);
-    seal_sk(&w, p, p->initiator, PL_DELETE, inner, iw.len);
+    if (seal_sk(&w, p, p->initiator, PL_DELETE, inner, iw.len) != 0) return;   /* 相手には時間切れで畳ませる */
     p->my_msgid++;
     send_msg(p, out, w.len);
 }
@@ -928,7 +934,7 @@ static void reply_error(ike_peer_t *p, uint8_t ex, uint32_t msgid, uint16_t type
     inner_init(&iw, inner, sizeof(inner), &dnp);
     put_notify(&iw, 0, type, data, dlen);
     hdr_init(&w, out, sizeof(out), p, ex, (uint8_t)(F_RESPONSE | (p->initiator ? F_INITIATOR : 0)), msgid);
-    seal_sk(&w, p, p->initiator, PL_NOTIFY, inner, iw.len);
+    if (seal_sk(&w, p, p->initiator, PL_NOTIFY, inner, iw.len) != 0) return;
     send_resp(p, out, w.len, msgid);
     ST(p)->n_err++;
 }
@@ -1007,10 +1013,15 @@ static void r_sa_init(ike_peer_t *p, uint8_t *m, uint32_t len, const parsed_t *q
         return;
     }
     memcpy(p->spi_i, m, 8);
-    crypto_random(p->spi_r, 8);
+    if (crypto_random(p->spi_r, 8) != 0 || crypto_random(p->nr, NONCE_LEN) != 0) {
+        /* 応答しない(相手は送り直し、取れるようになれば次で答える)*/
+        uart_printf("[ike] IKE_SA_INIT: 乱数を取れない(SPI / Nonce)。答えない\n");
+        crypto_wipe(shared, sizeof(shared));
+        sa_clear(p);
+        return;
+    }
     memcpy(p->ni, q->nonce, q->nonce_len);
     p->ni_len = q->nonce_len;
-    crypto_random(p->nr, NONCE_LEN);
     p->nr_len = NONCE_LEN;
     hdr_init(&w, out, sizeof(out), p, EX_IKE_SA_INIT, F_RESPONSE, 0);
     put_sa(&w, p, num, PROTO_IKE, 0);
@@ -1075,7 +1086,10 @@ static void r_auth(ike_peer_t *p, const parsed_t *q, uint32_t msgid)
                          : "TS がホスト間・全プロトコル・全ポートを含まない");
         put_notify(&iw, 0, why, NULL, 0);
         hdr_init(&w, out, sizeof(out), p, EX_IKE_AUTH, F_RESPONSE, msgid);
-        seal_sk(&w, p, 0, PL_IDR, inner, iw.len);
+        if (seal_sk(&w, p, 0, PL_IDR, inner, iw.len) != 0) {
+            sa_clear(p);
+            return;
+        }
         p->state = ST_ESTABLISHED;   /* IKE SA だけは成立(子は無し)*/
         p->child_up = 0;
         send_resp(p, out, w.len, msgid);
@@ -1085,12 +1099,19 @@ static void r_auth(ike_peer_t *p, const parsed_t *q, uint32_t msgid)
     }
     p->esp_spi_out = peer_spi;
     p->esp_spi_in = alloc_spi_in(p);
+    if (p->esp_spi_in == 0) {   /* 乱数を取れない。答えず交渉を捨てる(相手は送り直す)*/
+        sa_clear(p);
+        return;
+    }
     put_notify(&iw, 0, N_USE_TRANSPORT_MODE, NULL, 0);
     put_sa(&iw, p, num, PROTO_ESP, p->esp_spi_in);
     put_ts(&iw, PL_TSI, p->peer, 0);
     put_ts(&iw, PL_TSR, self_ip(p), 0);
     hdr_init(&w, out, sizeof(out), p, EX_IKE_AUTH, F_RESPONSE, msgid);
-    seal_sk(&w, p, 0, PL_IDR, inner, iw.len);
+    if (seal_sk(&w, p, 0, PL_IDR, inner, iw.len) != 0) {
+        sa_clear(p);
+        return;
+    }
     if (install_child(p) != 0) {
         reply_error(p, EX_IKE_AUTH, msgid, N_NO_PROPOSAL_CHOSEN, NULL, 0);
         sa_clear(p);
@@ -1144,8 +1165,7 @@ static void on_informational_req(ike_peer_t *p, const parsed_t *q, uint32_t msgi
         p->child_up = 0;
     }
     hdr_init(&w, out, sizeof(out), p, EX_INFORMATIONAL, (uint8_t)(F_RESPONSE | (p->initiator ? F_INITIATOR : 0)), msgid);
-    seal_sk(&w, p, p->initiator, first, inner, iw.len);
-    send_resp(p, out, w.len, msgid);
+    if (seal_sk(&w, p, p->initiator, first, inner, iw.len) == 0) send_resp(p, out, w.len, msgid);
     if (ike_del) {
         uart_printf("[ike] 相手が IKE SA を消した\n");
         main_teardown(p);
@@ -1179,8 +1199,10 @@ static void i_send_sa_init(ike_peer_t *p)
 
 static int i_start(ike_peer_t *p)
 {
-    crypto_random(p->spi_i, 8);
-    crypto_random(p->ni, NONCE_LEN);
+    if (crypto_random(p->spi_i, 8) != 0 || crypto_random(p->ni, NONCE_LEN) != 0) {
+        uart_printf("[ike] 乱数を取れない(SPI / Nonce)\n");
+        return -1;
+    }
     p->ni_len = NONCE_LEN;
     if (ke_initiator_make(p) != 0) return -1;
     p->initiator = 1;
@@ -1190,7 +1212,7 @@ static int i_start(ike_peer_t *p)
     return 0;
 }
 
-static void i_send_auth(ike_peer_t *p)
+static int i_send_auth(ike_peer_t *p)
 {
     static uint8_t out[MSG_MAX];
     static uint8_t inner[1024];
@@ -1203,14 +1225,16 @@ static void i_send_auth(ike_peer_t *p)
     put_auth(&iw, auth, p->prf_len);
     put_notify(&iw, 0, N_USE_TRANSPORT_MODE, NULL, 0);
     p->esp_spi_in = alloc_spi_in(p);
+    if (p->esp_spi_in == 0) return -1;
     put_sa(&iw, p, 1, PROTO_ESP, p->esp_spi_in);
     put_ts(&iw, PL_TSI, self_ip(p), s_test_ts_proto);
     put_ts(&iw, PL_TSR, p->peer, s_test_ts_proto);
     hdr_init(&w, out, sizeof(out), p, EX_IKE_AUTH, F_INITIATOR, 1);
-    seal_sk(&w, p, 1, PL_IDI, inner, iw.len);
+    if (seal_sk(&w, p, 1, PL_IDI, inner, iw.len) != 0) return -1;
     p->state = ST_I_AUTH;
     p->my_msgid = 2;
     send_req(p, out, w.len);
+    return 0;
 }
 
 /*=================================================================
@@ -1269,7 +1293,7 @@ static void i_on_sa_init_resp(ike_peer_t *p, uint8_t *m, uint32_t len, const par
     derive_ike_keys(p, shared);
     crypto_wipe(shared, sizeof(shared));
     p->got_resp = 1;
-    i_send_auth(p);
+    if (i_send_auth(p) != 0) p->state = ST_NONE;   /* 乱数を取れない。ike_up() に失敗として返す */
 }
 
 /* IKE_AUTH の応答(保護されている = 鍵を知る相手から)。誤りなら交渉は失敗。 */
@@ -1535,7 +1559,10 @@ static int wait_until(ike_peer_t *p, int (*done)(const ike_peer_t *))
     return p->fail ? -1 : 0;
 }
 
-static int done_init(const ike_peer_t *p) { return p->state == ST_I_AUTH || p->state == ST_ESTABLISHED; }
+static int done_init(const ike_peer_t *p)
+{
+    return p->state == ST_I_AUTH || p->state == ST_ESTABLISHED || p->state == ST_NONE;   /* NONE = 送れなかった */
+}
 static int done_auth(const ike_peer_t *p) { return p->state == ST_ESTABLISHED; }
 static int done_resp(const ike_peer_t *p) { return p->got_resp; }
 
@@ -1553,11 +1580,13 @@ int ike_up(uint32_t ip)
     /* 1 回の待ちの中で IKE_SA_INIT の応答と IKE_AUTH の応答の両方を処理することがある
      * (どちらの段で失敗したかは状態で見る)。 */
     int r = wait_until(p, done_init);
-    if (r == 0 && p->state != ST_ESTABLISHED) r = wait_until(p, done_auth);
+    if (r == 0 && p->state == ST_I_AUTH) r = wait_until(p, done_auth);
     if (r < 0 || p->state != ST_ESTABLISHED) {
         if (p->state == ST_I_INIT) {
             if (p->last_notify) uart_printf("[ike] IKE_SA_INIT を断られた(通知 %u)\n", p->last_notify);
             else uart_printf("[ike] IKE_SA_INIT の応答が来ない / 失敗\n");
+        } else if (p->state == ST_NONE) {
+            uart_printf("[ike] IKE_AUTH を送れなかった\n");
         } else {
             uart_printf("[ike] IKE_AUTH の応答が来ない / 失敗\n");
             /* 鍵ができているので、相手に残りうる IKE SA(子 SA を作れずに成立したもの)を畳ませる */
@@ -1587,7 +1616,10 @@ void ike_down(uint32_t ip)
     put8(&iw, PROTO_IKE); put8(&iw, 0); put16(&iw, 0);   /* IKE SA ごと(子も一緒に消える)*/
     pl_end(&iw, h);
     hdr_init(&w, out, sizeof(out), p, EX_INFORMATIONAL, p->initiator ? F_INITIATOR : 0, p->my_msgid);
-    seal_sk(&w, p, p->initiator, PL_DELETE, inner, iw.len);
+    if (seal_sk(&w, p, p->initiator, PL_DELETE, inner, iw.len) != 0) {
+        main_teardown(p);   /* Delete を送れないので、こちらだけ畳む(相手は時間切れで畳む)*/
+        return;
+    }
     p->my_msgid++;
     p->state = ST_DELETING;
     send_req(p, out, w.len);

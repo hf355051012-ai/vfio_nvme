@@ -139,7 +139,7 @@ uint32_t nvme_auth_host_negotiate(nvme_auth_host_t *h, uint8_t *out) {
     /* struct nvmf_auth_dhchap_negotiate_data + protocol descriptor 1 個 = 72 バイト
      * (Linux の nvme_auth_set_dhchap_negotiate_data())。 */
     do {
-        crypto_random(&h->tid, sizeof(h->tid));
+        if (crypto_random(&h->tid, sizeof(h->tid)) != 0) return 0;   /* 乱数を取れない */
     } while (h->tid == 0);
     memset(out, 0, 72);
     out[0] = NVME_AUTH_TYPE_COMMON;
@@ -230,9 +230,9 @@ uint32_t nvme_auth_host_reply(nvme_auth_host_t *h, const uint8_t *in, uint32_t i
         /* 双方向: こちらからも C2 を出し、S2(0 以外)を付ける
          * (Linux の nvme_auth_set_dhchap_reply_data())。 */
         h->bidir = 1;
-        crypto_random(h->c2, hl);
+        if (crypto_random(h->c2, hl) != 0) { *why = "乱数を取れない(C2)"; return 0; }
         do {
-            crypto_random(&h->s2, sizeof(h->s2));
+            if (crypto_random(&h->s2, sizeof(h->s2)) != 0) { *why = "乱数を取れない(S2)"; return 0; }
         } while (h->s2 == 0);
         out[8] = 1;   /* cvalid */
         memcpy(out + 16u + hl, h->c2, hl);

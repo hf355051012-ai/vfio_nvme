@@ -1,5 +1,6 @@
 #include "crypto.h"
 
+#include <errno.h>
 #include <string.h>
 #include <sys/random.h>
 
@@ -574,6 +575,7 @@ int crypto_random(void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     while (len) {
         const ssize_t r = getrandom(p, len, 0);
+        if (r < 0 && errno == EINTR) continue;   /* シグナルで割り込まれただけ。やり直す */
         if (r <= 0) return -1;
         p += r;
         len -= (size_t)r;

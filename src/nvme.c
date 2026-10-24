@@ -870,7 +870,9 @@ static job_result_t nvme_connect_job_step(job_t *self)
             jc->auth.hostnqn = NVME_HOST_NQN;
             jc->auth.subnqn = ctx->subnqn;
             jc->auth_failed = 0;
-            nvme_auth_exec_send(jc, nvme_auth_host_negotiate(&jc->auth, jc->auth_tx));
+            const uint32_t n = nvme_auth_host_negotiate(&jc->auth, jc->auth_tx);
+            if (n == 0) return nvme_connect_job_fail(jc, 1, 0, "認証: 乱数を取れない");
+            nvme_auth_exec_send(jc, n);
             self->state = NCONN_ST_AUTH_NEGOTIATE;
             return JOB_WAITING;
         }

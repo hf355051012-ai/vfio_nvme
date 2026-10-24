@@ -655,6 +655,7 @@ job_result_t nvme_rdma_connect_job_step(job_t *self)
             ctx->auth_failed = 0;
             ctx->auth_phase = NVMER_AUTH_NEG;
             ctx->auth_len = nvme_auth_host_negotiate(&ctx->auth, (uint8_t *)(uintptr_t)&ctx->send_buf[64]);
+            if (ctx->auth_len == 0) return nvmer_fail(ctx, "認証: 乱数を取れない");
             self->state = NVMER_ST_AUTH_SEND;
             return JOB_WAITING;
         }
