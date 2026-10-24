@@ -55,7 +55,7 @@
 #define IB_CM_CLASS_VERSION 2u
 
 enum { SQ_SEND_FREE = 1, SQ_SEND_LOGIN, SQ_WRITE, SQ_READ };
-enum { ST_IDLE = 0, ST_CM_WAIT, ST_RUN };
+enum { ST_IDLE = 0, ST_CM_WAIT, ST_RUN, ST_HCA_WAIT };   /* ST_HCA_WAIT: HCA の作り直しの後、古い CM ジョブの終わりを待つ(R5)*/
 
 #define ISERT_HOLD_MAX    16u                   /* CmdSN の先回りを保留する数(受信スロットごと持つ)*/
 
@@ -92,6 +92,7 @@ typedef struct {
     struct { uint64_t va; uint32_t stag, len; uint8_t *dst; } rd[ISERT_TASKS];
     /* ---- セッション ---- */
     uint8_t       ffp, login_started, logged_out, login_failed;
+    volatile uint8_t hca_reset;   /* HCA を作り直した(R5)。次の周回で接続を捨てて待ち受けに戻る */
     uint8_t       isid[6];
     uint16_t      tsih, tsih_next, cid;
     uint32_t      stat_sn, exp_cmd_sn;
@@ -884,7 +885,18 @@ static int check_dreq(void)
 static job_result_t isert_step(job_t *self)
 {
     s_cur = (isert_t *)self->ctx;
+    if (s_i.hca_reset) {
+        /* QP の記録は iscsit_iser_hca_lost() が消してある(作り直した後の FW には無い)。 */
+        s_i.hca_reset = 0;
+        session_reset();
+        s_i.st = ST_HCA_WAIT;
+    }
     switch (s_i.st) {
+    case ST_HCA_WAIT:
+        if (job_count_by_ctx(&s_i.cm) != 0) return JOB_WAITING;   /* 取り消した CM ジョブが終わるまで */
+        uart_printf("[iser] %s: HCA を作り直したので待ち受けに戻る\n", s_i.self_label);
+        if (arm_cm() != 0) { uart_printf("[!] iser: CM ジョブを作れない\n"); s_i.st = ST_IDLE; }
+        return JOB_WAITING;
     case ST_CM_WAIT:
         if (s_i.cm.failed) { conn_down("CM の確立に失敗"); return JOB_WAITING; }
         if (!s_i.cm.established) return JOB_WAITING;
@@ -1015,6 +1027,32 @@ static job_result_t isert_step(job_t *self)
 /* ---------------------------------------------------------------- 公開 */
 
 int iscsit_iser_started(void) { return s_iser[0].started || s_iser[1].started; }
+
+/*=================================================================
+ * HCA を作り直す前に(R5)、その装置の iSER ターゲットの接続を**装置に触らずに**捨てる。
+ * QP の記録を消し、CM ジョブを取り消し、本体のジョブには次の周回で待ち受けに戻らせる。
+ * 全コアを止めている間に呼ぶ。相手(イニシエータ)は RC の再送が尽きて自分で繋ぎ直す。
+ *
+ * 戻り値:
+ *   畳んだ実体の数
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+unsigned iscsit_iser_hca_lost(mlx5_dev_t *dev)
+{
+    unsigned n = 0;
+    for (unsigned k = 0; k < ISERT_INSTANCES; k++) {
+        isert_t *o = &s_iser[k];
+        if (!o->started || o->dev != dev) continue;
+        memset(&o->cm.rc_qp, 0, sizeof(o->cm.rc_qp));
+        memset(&o->cm.gsi_qp_storage, 0, sizeof(o->cm.gsi_qp_storage));
+        o->cm.established = 0;
+        job_cancel_by_ctx(&o->cm);
+        o->hca_reset = 1;
+        n++;
+    }
+    return n;
+}
 
 int iscsit_iser_start(mlx5_dev_t *dev, const char *self_label, const uint8_t peer_mac[6], unsigned inst,
                       unsigned core)

@@ -572,3 +572,28 @@ void iscsi_iser_status(void)
     uart_printf("iser-ini: %s tsih=%u CmdSN=%u MaxCmdSN=%u ExpStatSN=%u 未完了 %u、失敗 %u、Reject %u、NOP-In %u、即時データ上限 %u\n",
                 s.target, s.tsih, s.cmdsn, s.maxcmdsn, s.expstatsn, s.outstanding, s.errors, s.rejects, s.nop_in, s.imm_max);
 }
+
+/*=================================================================
+ * HCA を作り直す前に(R5)、その装置の接続を**装置に触らずに**捨てる(ログアウトも DREQ も
+ * 送らない。古い QP のドアベルは、作り直した後に別の物が使う UAR のページを叩く)。
+ * 次の `iserbench` は繋ぎ直す。全コアを止めている間に呼ぶ。
+ *
+ * 戻り値:
+ *   捨てた接続の数
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+unsigned iscsi_iser_hca_lost(mlx5_dev_t *dev)
+{
+    unsigned n = 0;
+    for (unsigned k = 0; k < SMP_MAX_CORES; k++) {
+        ii_t *o = &s_ii[k];
+        if (!o->connected || o->dev != dev) continue;
+        memset(&o->cm.rc_qp, 0, sizeof(o->cm.rc_qp));
+        memset(&o->cm.gsi_qp_storage, 0, sizeof(o->cm.gsi_qp_storage));
+        o->cm.established = 0;
+        o->connected = 0;
+        n++;
+    }
+    return n;
+}

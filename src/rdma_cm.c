@@ -72,6 +72,29 @@ uint16_t rdma_cm_recv_attr_id(const volatile uint8_t *recv_buf) {
 }
 
 /*=================================================================
+ * CM の REQ / REP に入れる LOCAL_CA_GUID。自分の MAC から EUI-64 を作り、HCA の作り直しの
+ * 世代を混ぜる。**0 にしない、作り直したら変える。**
+ *
+ * Linux の ib_cm は (remote_ca_guid, remote_qpn) で重複接続と TIMEWAIT を引く
+ * (cm.c の cm_insert_remote_qpn())。GUID が 0 だと別のノードと見分けられない。さらに
+ * **FLR の後の FW は QPN を同じ順で配り直す**ので、GUID まで同じだと、作り直した後の
+ * 新しい接続が相手に残っている古い接続(DREQ_SENT など)と重なり、stale connection として
+ * REJ される(R5 の試験で iSER のホストが 2 秒後に繋ぎ直して当たった)。世代 1 は従来の値。
+ *
+ * コール元:
+ *   rdma_cm_build_req(), rdma_cm_build_rep()
+ * ===============================================================*/
+static uint64_t rdma_cm_local_guid(const rdma_cm_ctx_t *ctx)
+{
+    uint64_t guid = 0;
+    for (unsigned i = 0; i < 3u; i++) guid = (guid << 8) | ctx->own_mac[i];
+    guid = (guid << 16) | 0xFFFEu;
+    for (unsigned i = 3; i < 6u; i++) guid = (guid << 8) | ctx->own_mac[i];
+    const uint32_t gen = ctx->dev ? ctx->dev->bringup_generation : 1u;
+    return guid ^ ((uint64_t)((gen ? gen : 1u) - 1u) << 24);
+}
+
+/*=================================================================
  * CM REQ を組み立てる。フィールドのバイトオフセットは IBTA Vol1 Ch12 の
  * Table 106。private data には cma_hdr(36 バイト)+ ULP private data を
  * 載せる(REQ にだけ cma_hdr が付く)。
@@ -93,17 +116,7 @@ static void rdma_cm_build_req(rdma_cm_ctx_t *ctx) {
     wr32be_ib(&p[0], ctx->local_comm_id); // LOCAL_COMM_ID
     /* SERVICE_ID = (RDMA_PS_TCP << 16) + 接続先ポート。相手はこれでリスナを引く。 */
     wr64be(&p[8], (RDMA_CM_PORT_SPACE_TCP << 16) | (uint64_t)ctx->service_port);
-    /* LOCAL_CA_GUID: 自分の MAC から EUI-64 を作る。**0 のままにしない。**
-     * Linux の ib_cm は (remote_ca_guid, remote_qpn) で重複接続と
-     * TIMEWAIT を引くので(cm.c の cm_insert_remote_qpn())、GUID が 0 だと
-     * 別のノードと見分けられない。 */
-    {
-        uint64_t guid = 0;
-        for (unsigned i = 0; i < 3u; i++) guid = (guid << 8) | ctx->own_mac[i];
-        guid = (guid << 16) | 0xFFFEu;
-        for (unsigned i = 3; i < 6u; i++) guid = (guid << 8) | ctx->own_mac[i];
-        wr64be(&p[16], guid); // LOCAL_CA_GUID
-    } // LOCAL_CA_GUID(プレースホルダ、未使用)
+    wr64be(&p[16], rdma_cm_local_guid(ctx)); // LOCAL_CA_GUID
     wr32be_ib(&p[28], 0); // LOCAL_Q_KEY(RCでは不要)
     p[32] = (uint8_t)(ctx->rc_qp.qpn >> 16);
     p[33] = (uint8_t)(ctx->rc_qp.qpn >> 8);
@@ -221,7 +234,7 @@ static void rdma_cm_build_rep(rdma_cm_ctx_t *ctx) {
     }
     p[26] = (uint8_t)(14u << 3); // TARGET_ACK_DELAY(pos0-4)=14
     p[27] = (uint8_t)(7u << 5); // RNR_RETRY_COUNT(pos0-2)=7
-    wr64be(&p[28], 0); // LOCAL_CA_GUID(プレースホルダ)
+    wr64be(&p[28], rdma_cm_local_guid(ctx)); // LOCAL_CA_GUID
 
     // PRIVATE_DATA(p[36..231]、196バイト) = nvme_rdma_cm_rep(32B)+padding。
     volatile uint8_t *priv = &p[36];
@@ -984,6 +997,12 @@ void rdma_cm_fill_addr(rdma_cm_ctx_t *ctx, mlx5_dev_t *dev, const char *self_lab
  *   rdma_short_disconnect()、nvme_rdma.c の nvmer_send_dreq()
  * ===============================================================*/
 int rdma_cm_disconnect(rdma_cm_ctx_t *ctx, uint32_t wait_ms) {
+    /* **HCA を作り直す前の GSI では送らない**(R5)。古い QP のドアベルは、作り直した後に
+     * 別の物が使う UAR のページを叩く。相手は RC の再送が尽きて気付く。 */
+    if (ctx->dev == 0 || ctx->gsi_qp == 0 ||
+        ctx->gsi_qp->gen != ctx->dev->bringup_generation) {
+        return 0;
+    }
     volatile uint8_t *buf = ctx->send_buf;
     for (unsigned i = 0; i < RDMA_CM_MAD_SIZE; i++) {
         buf[i] = 0;

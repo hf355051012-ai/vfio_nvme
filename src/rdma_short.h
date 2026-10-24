@@ -31,5 +31,7 @@ void rdma_short_shell(const char *args, mlx5_dev_t *dev0, mlx5_dev_t *dev1);
  * resource0_wc。失敗なら NULL)。unmap は UC へ戻す。 */
 void *hal_bar0_map_wc(const mlx5_dev_t *dev, uint64_t off, uint64_t len);
 void  hal_bar0_unmap_wc(const mlx5_dev_t *dev, void *p, uint64_t len);
+/* HCA を作り直す前に(R5)、その装置の接続を装置に触らずに捨てる(WC のページも UC に戻す)。 */
+unsigned rshort_hca_lost(mlx5_dev_t *dev);
 
 #endif /* RDMA_SHORT_H */

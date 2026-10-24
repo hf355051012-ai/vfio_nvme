@@ -14,6 +14,8 @@ int  iscsi_iser_connect(mlx5_dev_t *dev, uint32_t ip, const uint8_t mac[6], cons
 int  iscsi_iser_connect_ex(mlx5_dev_t *dev, unsigned pf, unsigned slot, int gsi_core,
                            uint32_t ip, const uint8_t mac[6], const char *target_iqn);
 void iscsi_iser_close(void);
+/* HCA を作り直す前に(R5)、その装置の接続を装置に触らずに捨てる。戻り値は捨てた数。 */
+unsigned iscsi_iser_hca_lost(mlx5_dev_t *dev);
 int  iscsi_iser_connected(void);
 int  iscsi_iser_bench(int is_read, uint32_t chunk, uint32_t qd, uint32_t runtime_ms,
                       uint64_t *bytes, uint32_t *count, uint32_t *elapsed_ms, uint32_t *mismatch);

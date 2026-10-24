@@ -3403,6 +3403,7 @@ int mlx5_qp_create_rc_ex(mlx5_dev_t *dev, mlx5_qp_t *qp, uint8_t qp_index, uint8
         ((uint8_t *)qp)[i] = 0;
     }
     qp->in_use = 1;
+    qp->gen = dev->bringup_generation;
     qp->qp_index = qp_index; // ゼロクリアの後で設定すること(前に設定すると消える)
     qp->local_psn = (uint32_t)(timer_now() & 0x00FFFFFFu); // 24bit PSN空間
 
@@ -3861,6 +3862,13 @@ static int mlx5_destroy_obj24(mlx5_dev_t *dev, uint16_t opcode, uint32_t id, con
 int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
     int failed = 0;
 
+    /* **HCA を作り直す前に作った QP には何も出さない**(R5)。FLR の後の FW にはもう無く、同じ番号が
+     * 作り直した後の別の物(Ethernet の CQ や別の接続の QP)を指していることがある。記録だけ消す。 */
+    if (qp->gen != dev->bringup_generation) {
+        for (unsigned i = 0; i < sizeof(*qp); i++) ((uint8_t *)qp)[i] = 0;
+        return 0;
+    }
+
     if (qp->qpn != 0 && dev->rcqp[mlx5_rcqp_slot(qp)].qpn == qp->qpn) dev->rcqp[mlx5_rcqp_slot(qp)].qpn = 0;
 
     if (qp->qpn != 0) {
@@ -3928,6 +3936,7 @@ static int mlx5_qp_create_ud_common(mlx5_dev_t *dev, mlx5_qp_t *qp, uint8_t st) 
         ((uint8_t *)qp)[i] = 0;
     }
     qp->in_use = 1;
+    qp->gen = dev->bringup_generation;
     qp->local_psn = (uint32_t)(timer_now() & 0x00FFFFFFu);
 
     /* RC 側と同じく、途中で失敗したらそこまでに取れたぶんを返す。 */

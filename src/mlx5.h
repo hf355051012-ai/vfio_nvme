@@ -340,6 +340,7 @@ typedef struct {
     uint32_t qkey;
     uint8_t  qp_index;
     uint8_t  path_mtu;
+    uint32_t gen;         // 作ったときの dev->bringup_generation(R5: 作り直した後の古い QP には DESTROY を出さない)
 } mlx5_qp_t;
 
 /* **添字が範囲外なら 0 番へ倒す。** 昔は `qp_index == 0 ? A : B` の三項

@@ -1823,3 +1823,32 @@ void rdma_short_shell(const char *args, mlx5_dev_t *dev0, mlx5_dev_t *dev1) {
     }
     rs_help();
 }
+
+/*=================================================================
+ * HCA を作り直す前に(R5)、その装置の接続を**装置に触らずに**捨てる。QP の記録を消し、
+ * BlueFlame 用に WC で貼ったページを UC に戻す(戻さないと、作り直した後に同じ UAR 番号を
+ * 使う送信キューのドアベルが WC のページに書かれて届かない)。全コアを止めている間に呼ぶ。
+ *
+ * 戻り値:
+ *   捨てた接続の数
+ * コール元:
+ *   main.c の app_hca_recover()
+ * ===============================================================*/
+unsigned rshort_hca_lost(mlx5_dev_t *dev)
+{
+    unsigned n = 0;
+    for (unsigned k = 0; k < 2u; k++) {
+        rs_conn_t *c = &s_rsv[k];
+        if (c->cm.dev != dev || !c->cm.rc_qp.in_use) continue;
+        if (c->bf_page) {
+            hal_bar0_unmap_wc(c->dev, (void *)(uintptr_t)c->bf_page, 4096u);
+            c->bf_page = 0;
+        }
+        memset(&c->cm.rc_qp, 0, sizeof(c->cm.rc_qp));
+        memset(&c->cm.gsi_qp_storage, 0, sizeof(c->cm.gsi_qp_storage));
+        c->cm.established = 0;
+        c->connected = 0;
+        n++;
+    }
+    return n;
+}

@@ -9046,8 +9046,13 @@ static void app_hca_recover(unsigned pf, unsigned reason)
         return;
     }
 
-    /* 2. RDMA の常駐ターゲットを装置に触らずに畳む */
+    /* 2. RDMA を使うものを装置に触らずに畳む(NVMe-oF RDMA の常駐ターゲットは後で立て直す。
+     *    iSER のターゲットは自分で待ち受けに戻る。iSER のイニシエータと rshort は次の接続で張り直す。
+     *    NVMe-oF RDMA のイニシエータは世代の違いを見て次の bench で張り直す)*/
     const unsigned rdma = nvmet_rdma_hca_lost(dev);
+    const unsigned isert = iscsit_iser_hca_lost(dev);
+    const unsigned iseri = iscsi_iser_hca_lost(dev);
+    const unsigned rsl = rshort_hca_lost(dev);
 
     /* 3. FLR -> bring-up */
     const int slot = s_slot[pf];
@@ -9080,9 +9085,10 @@ static void app_hca_recover(unsigned pf, unsigned reason)
     }
     H->recovered++;
     const unsigned rs = rdma ? nvmet_rdma_hca_restart(dev) : 0u;
-    uart_printf("[hca] %s: 作り直した(%llu ms、うち全コアを止めるまで %llu ms、世代 %u、FLR=%d、RDMA の常駐ターゲット %u 組を立て直した)\n",
+    uart_printf("[hca] %s: 作り直した(%llu ms、うち全コアを止めるまで %llu ms、世代 %u、FLR=%d、"
+                "NVMe-oF RDMA の常駐ターゲット %u 組を立て直した、iSER ターゲット %u・iSER イニシエータ %u・rshort %u 本を捨てた)\n",
                 label, (unsigned long long)ms, (unsigned long long)H->last_halt_ms,
-                dev->bringup_generation, frc, rs);
+                dev->bringup_generation, frc, rs, isert, iseri, rsl);
 }
 
 static void app_hca_watch(void)
@@ -9102,8 +9108,17 @@ static void app_hca_watch(void)
             }
         }
         if (!r) continue;
-        H->detected++;
+        if (!dev->hca_dead) H->detected++;   /* 1 回の障害で 1 回だけ数える */
         H->reason_last = r;
+        /* **シェルのコマンドの途中では作り直さない**(core0 のコマンドが装置を使っている最中に作り直すと、
+         * 戻ったコマンドが古い QP を使い続ける)。死んだことにしてコマンドを早く終わらせ、戻ってから作り直す。 */
+        if (s_shell_busy && s_hca_recover) {
+            if (!dev->hca_dead) uart_printf("[hca] PF%u: 致命的(%s)-- シェルのコマンドが終わってから作り直す\n",
+                                            pf, mlx5_health_str(r));
+            dev->hca_dead = 1;
+            H->inject |= (r & MLX5_HEALTH_INJECT);
+            continue;
+        }
         if (!s_hca_recover) {
             if (!dev->hca_dead) uart_printf("[hca] PF%u: 致命的(%s)-- hcarecover off なので作り直さない\n",
                                             pf, mlx5_health_str(r));
