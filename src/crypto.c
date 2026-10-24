@@ -320,6 +320,8 @@ static void hash_compress(crypto_hash_ctx_t *c, const uint8_t *blk) {
 void crypto_hash_update(crypto_hash_ctx_t *c, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     const size_t bs = crypto_hash_block(c->id);
+    if (len == 0) return;   /* data は NULL のことがある(空の info など)。memcpy に NULL を渡さない */
+    if (bs == 0) return;    /* 知らない id。下の while が止まらず範囲外を読み続ける */
     c->total += len;
     if (c->fill) {
         size_t take = bs - c->fill;

@@ -382,7 +382,7 @@ static const uint8_t *iov_take(const crypto_iov_t *v, int nv, int *vi, size_t *v
     while (got < len && *vi < nv) {
         size_t c = v[*vi].n - *vo;
         if (c > len - got) c = len - got;
-        memcpy(tmp + got, (const uint8_t *)v[*vi].p + *vo, c);
+        if (c) memcpy(tmp + got, (const uint8_t *)v[*vi].p + *vo, c);   /* 空の断片は p が NULL */
         got += c;
         *vo += c;
         if (*vo == v[*vi].n) { (*vi)++; *vo = 0; }

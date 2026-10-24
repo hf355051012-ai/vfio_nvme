@@ -176,6 +176,7 @@ static inline void volatile_fast_zero(volatile void *dst, size_t len)
 static inline void volatile_fast_copy(volatile void *dst, const volatile void *src, size_t len)
 {
 #if defined(__x86_64__)
+    if (len == 0) return;   /* データの無いセグメントでは src が NULL。memcpy に NULL を渡すのは未定義動作 */
     memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, len);
     return;
 #else

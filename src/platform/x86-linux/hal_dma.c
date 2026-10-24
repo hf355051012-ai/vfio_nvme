@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 
 /* mlx5.h(board.h 等を引き込むので include せず)の x86 分岐と同じ宣言。 */
 uint64_t mlx5_dma_addr(const volatile void *cpu_ptr);
@@ -57,6 +58,10 @@ static void remap_process_memory(void)
     }
     char line[512];
     unsigned mapped = 0, skipped = 0;
+    /* 物理メモリの半分より大きい領域は固定しない。固定はページを実際に割り当てるので、ASan の影の領域
+     * (NORESERVE の数 TB)のような予約だけの領域を固定するとメモリを使い切って OOM で殺される。 */
+    const long pg = sysconf(_SC_PAGESIZE), np = sysconf(_SC_PHYS_PAGES);
+    const uint64_t pin_max = (pg > 0 && np > 0) ? (uint64_t)pg * (uint64_t)np / 2u : (uint64_t)1 << 40;
     while (fgets(line, sizeof(line), f)) {
         uint64_t start = 0, end = 0;
         char perms[8] = {0};
@@ -73,6 +78,12 @@ static void remap_process_memory(void)
         if (s_nregions >= DMA_MAX_REGIONS) { skipped++; continue; }
 
         uint64_t sz   = end - start;
+        if (sz > pin_max) {
+            uart_printf("[hal_dma] %lluMB の領域は物理メモリの半分を超えるので固定しない (%s)\n",
+                        (unsigned long long)(sz >> 20), path[0] ? path : "名前なし");
+            skipped++;
+            continue;
+        }
         uint64_t iova = s_next_iova;
         if (vfio_dma_map((void *)(uintptr_t)start, iova, sz) == 0) {
             s_regions[s_nregions].va_start   = (uintptr_t)start;

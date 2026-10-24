@@ -29,7 +29,15 @@
  *
  * レジスタ: xmm0-7 AES の 8 本 / xmm8 lo / xmm9 hi / xmm10 mid / xmm11 x /
  *           xmm12, xmm13 作業用 / xmm14 1 本目のカウンタのブロック / r11d カウンタの値。
+ *
+ * CET: -fcf-protection のときは <cet.h> が .note.gnu.property(IBT + SHSTK)を出し、関数の入口に endbr64 を置く。
+ * 印の無いオブジェクトが 1 つでも混ざると、リンクした全体が CET の印を失う。
  */
+#if defined(__CET__)
+#include <cet.h>
+#else
+#define _CET_ENDBR
+#endif
     .intel_syntax noprefix
     .section .rodata
     .balign 16
@@ -54,6 +62,7 @@
     .globl crypto_aesgcm8_avx
     .type crypto_aesgcm8_avx, @function
 crypto_aesgcm8_avx:
+    _CET_ENDBR
     mov     r10, [rsp + 8]                  /* gh */
     test    rdx, rdx
     jz      .La10_done
@@ -355,6 +364,7 @@ crypto_aesgcm8_avx:
     .globl crypto_aesgcm8_avx14
     .type crypto_aesgcm8_avx14, @function
 crypto_aesgcm8_avx14:
+    _CET_ENDBR
     mov     r10, [rsp + 8]                  /* gh */
     test    rdx, rdx
     jz      .La14_done
