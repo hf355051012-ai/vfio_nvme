@@ -122,7 +122,7 @@ static void *worker_main(void *argp)
         if (sleeping || ++idle_chk >= 256u) {
             idle_chk = 0;
             sleeping = !job_core_has_jobs(a->core_index) && !net_core_has_rx(a->core_index);
-            if (sleeping) { usleep(100); continue; }
+            if (sleeping) { (*a->hb)++; usleep(100); continue; }   /* 眠っていても進める(監視が固まりと見ない)*/
         }
         (*a->hb)++;
         sim_delay_tick();  /* 性能切り分け用(g_sim_delay_us[1]=core1、原因特定後は0のまま無害) */
@@ -323,4 +323,26 @@ void smp_halt_point(void)
         s_halt_ack[c] = 1;
         usleep(1000);
     }
+}
+
+/*=================================================================
+ * ワーカのハートビート(R6 の監視)。worker_main() の 1 周ごと(眠っている間も)に増える。
+ * 止めている間(smp_halt_workers())は増えない。
+ *
+ * 引数:
+ *   core - 1..SMP_MAX_CORES-1
+ *   hb   - ハートビートの格納先
+ * 戻り値:
+ *   1=そのコアのワーカが起きている、0=起きていない
+ * コール元:
+ *   main.c の app_watch_main()
+ * ===============================================================*/
+int smp_core_progress(unsigned core, uint64_t *hb)
+{
+    if (core == 0u || core >= SMP_MAX_CORES) return 0;
+    volatile uint64_t *h;
+    volatile int *alive;
+    core_slots(core, &h, &alive);
+    if (hb) *hb = *h;
+    return *alive ? 1 : 0;
 }

@@ -42,6 +42,9 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include "timestamp.h" /* ts コマンド(ts_log ダンプ) */
 #include "tcp.h"       /* ackthresh コマンド(g_tcp_ack_threshold) */
 #include "ipsec.h"     /* ipsec コマンド */
@@ -151,6 +154,8 @@ static mlx5_dev_t s_dev0, s_dev1; /* 大きい構造体なので static */
 static void app_link_stat(const char *a);   /* `linkstat`(R4)*/
 static void app_hca_stat(const char *a);    /* `hcastat`(R5)*/
 static void app_hca_fault(const char *a);   /* `hcafault`(R5)*/
+static void app_wdog_cmd(const char *a);    /* `wdog`(R6)*/
+static void app_sd_notify(const char *msg); /* systemd への通知(R6)*/
 static int s_mcpromisc_on = 1;               /* `mcpromisc` の最後の設定(HCA を作り直した後に流し直す)*/
 
 /*=================================================================
@@ -250,6 +255,7 @@ static uint32_t x86_cfg_rd(void *ctx, uint32_t off)
 static void app_shutdown(const char *reason, int code);
 /* 監視スレッド(シグナル / REQ / ERR 割り込み)が立てる旗。0 以外なら終了を求められている。 */
 static volatile int s_app_stop_req;
+static volatile int s_app_stop_code;   /* 0 以外 = systemd に起動し直させる(R6 の L3)*/
 static const char *volatile s_app_stop_reason;
 /* シェルがコマンドを実行中か(SIGINT を「コマンドの中断」と「終了」に分けるため)。 */
 static volatile int s_shell_busy;
@@ -7482,6 +7488,9 @@ static void shell_dispatch(char *line, int s0, int s1)
         uart_printf("rdmaacktmo: %u(1 回 %llu us、再送 7 回で約 %llu ms)\n", t,
                     (unsigned long long)((4096ull << t) / 1000ull),
                     (unsigned long long)((4096ull << t) * 8ull / 1000000ull));
+    } else if (strncmp(line, "wdog", 4) == 0) {
+        /* wdog [on|off|limit <秒>|hang <core> <秒>] -- ワーカ / core0 の固まりの監視と L3(PLAN_recovery.md の R6) */
+        app_wdog_cmd(line + 4);
     } else if (strncmp(line, "hcastat", 7) == 0) {
         /* hcastat [clear]            -- HCA の健康診断と作り直しの数(PLAN_recovery.md の R5)
          * hcastat recover on|off     -- 作り直しを止めて検出だけにする(陰性対照) */
@@ -8798,6 +8807,27 @@ static void run_shell(int s0, int s1)
     shell_editor_t ed = {0};
     ed.hist_idx = s_hist_count;
     const int in_tty = isatty(0);
+    /* R6: 起動時のコマンド(VFIO_NVME_INIT="nvmet 4421;iscsit")。systemd が起動し直したときに
+     * ターゲットを立て直すため。`;` で区切る。 */
+    {
+        const char *init = getenv("VFIO_NVME_INIT");
+        if (init != NULL && *init) {
+            char buf[SHELL_LINE_MAX];
+            size_t n = strlen(init);
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
+            memcpy(buf, init, n);
+            buf[n] = 0;
+            for (char *c = strtok(buf, ";"); c != NULL; c = strtok(NULL, ";")) {
+                while (*c == ' ') c++;
+                if (!*c) continue;
+                uart_printf("[main] 起動時のコマンド: %s\n", c);
+                s_shell_busy = 1;
+                shell_dispatch(c, s0, s1);
+                s_shell_busy = 0;
+            }
+        }
+    }
+    app_sd_notify("READY=1");
     for (;;) {
         unsigned char ch;
         ssize_t n;
@@ -8820,7 +8850,7 @@ static void run_shell(int s0, int s1)
             s_app_stop_reason = "標準入力が閉じた";
             s_app_stop_req = 1;
         }
-        if (s_app_stop_req) app_shutdown(s_app_stop_reason ? s_app_stop_reason : "?", 0);
+        if (s_app_stop_req) app_shutdown(s_app_stop_reason ? s_app_stop_reason : "?", s_app_stop_code);
         /* アイドル: 常駐ジョブ(nvmet ターゲット等)と受信ポーリングを回す。 */
         job_scheduler_tick();
         net_poll_all_and_dispatch();
@@ -8907,6 +8937,125 @@ static void app_request_stop(const char *reason)
     g_uart_abort = 1;
 }
 
+/* 終了コード付きで終わらせる(R6 の L3)。systemd の Restart=on-failure が起動し直すように 0 以外を返す。
+ *   3 = HCA の作り直しを諦めた、4 = ジョブ / core0 が固まった、5 = 終了の手順が 15 秒で終わらなかった */
+static void app_request_stop_code(const char *reason, int code)
+{
+    if (!s_app_stop_req) { s_app_stop_reason = reason; s_app_stop_code = code; }
+    s_app_stop_req = 1;
+    g_uart_abort = 1;
+}
+
+/*=================================================================
+ * **監視(R6 の L3)**。監視スレッドが 1 秒ごとに見る:
+ *  - ワーカのハートビート(worker_main() の 1 周ごと、眠っている間も増える)が wdog_worker_s 秒止まった
+ *  - core0 のハートビート(監視ジョブの 1 周ごと)が 60 秒(シェルのコマンドの最中は 600 秒)止まった
+ *  - 終了を求めてから 15 秒たっても終わらない(core0 が固まっている)-> DMA を止めて _exit
+ * 固まったら記録し、`wdog on`(または VFIO_NVME_L3=1)なら終了コード 4 で終わる。systemd の下で動かすときは
+ * NOTIFY_SOCKET に READY=1 と、固まっていない間だけ WATCHDOG=1 を送る(WatchdogSec で監視される)。
+ * ===============================================================*/
+static volatile int      s_l3_exit;            /* 1 = 固まり・作り直しの諦めでプロセスを終える */
+static volatile uint32_t s_wdog_worker_s = 120u;
+static volatile uint64_t s_core0_beat;
+static volatile int      s_wdog_stuck;
+static uint32_t          s_wdog_events;
+static const char       *s_notify_sock;
+
+static void app_sd_notify(const char *msg)
+{
+    if (!s_notify_sock || !*s_notify_sock) return;
+    const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    const size_t n = strlen(s_notify_sock);
+    if (n < sizeof(a.sun_path)) {
+        memcpy(a.sun_path, s_notify_sock, n);
+        if (a.sun_path[0] == '@') a.sun_path[0] = 0;   /* 抽象名前空間 */
+        (void)!sendto(fd, msg, strlen(msg), MSG_NOSIGNAL, (struct sockaddr *)&a,
+                      (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n));
+    }
+    close(fd);
+}
+
+static void app_watchdog_tick(void)
+{
+    static uint64_t s_stop_at, s_last_hb[SMP_MAX_CORES], s_last_at[SMP_MAX_CORES];
+    const uint64_t now = timer_now();
+    if (s_app_stop_req) {
+        if (s_stop_at == 0) s_stop_at = now;
+        else if (now - s_stop_at > 15000000000ull) {
+            static const char msg[] = "\n[監視] 終了の手順が 15 秒で終わらない -- NIC の DMA を止めて終わる\n";
+            (void)!write(2, msg, sizeof(msg) - 1);
+            vfio_emergency_stop_dma();
+            _exit(s_app_stop_code ? s_app_stop_code : 5);
+        }
+        return;
+    }
+    char what[64] = "";
+    for (unsigned c = 1; c < SMP_MAX_CORES && !what[0]; c++) {
+        uint64_t hb = 0;
+        if (!smp_core_progress(c, &hb)) continue;
+        if (hb != s_last_hb[c] || g_smp_halt_req || s_last_at[c] == 0) { s_last_hb[c] = hb; s_last_at[c] = now; continue; }
+        if (now - s_last_at[c] > (uint64_t)s_wdog_worker_s * 1000000000ull)
+            snprintf(what, sizeof(what), "core%u のワーカ(%llu 秒進まない)", c,
+                     (unsigned long long)((now - s_last_at[c]) / 1000000000ull));
+    }
+    if (!what[0] && s_core0_beat) {
+        const uint64_t lim = (s_shell_busy ? 600ull : 60ull) * 1000000000ull;
+        if (now - s_core0_beat > lim)
+            snprintf(what, sizeof(what), "core0(%llu 秒進まない)", (unsigned long long)((now - s_core0_beat) / 1000000000ull));
+    }
+    if (what[0]) {
+        if (!s_wdog_stuck) {
+            s_wdog_events++;
+            uart_printf("\n[監視] %s が固まった%s\n", what, s_l3_exit ? " -- 終わる(L3)" : "(wdog off なので記録だけ)");
+        }
+        s_wdog_stuck = 1;
+        if (s_l3_exit) app_request_stop_code("ジョブが固まった(監視)", 4);
+        return;
+    }
+    s_wdog_stuck = 0;
+    app_sd_notify("WATCHDOG=1");
+}
+
+/* 試験用(`wdog hang <core> <秒>`): そのコアでジョブを固まらせる(何も返さずに回り続ける)。 */
+static job_result_t app_hang_step(job_t *self)
+{
+    const uint64_t t0 = timer_now();
+    const unsigned sec = (unsigned)(uintptr_t)self->ctx;
+    while (!timeout_ms(t0, sec * 1000u)) { }
+    return JOB_DONE;
+}
+
+static void app_wdog_cmd(const char *a)
+{
+    while (*a == ' ') a++;
+    if (strncmp(a, "on", 2) == 0) s_l3_exit = 1;
+    else if (strncmp(a, "off", 3) == 0) s_l3_exit = 0;
+    else if (strncmp(a, "limit", 5) == 0) {
+        const unsigned v = (unsigned)strtoul(a + 5, NULL, 10);
+        if (v >= 2u) s_wdog_worker_s = v;
+    } else if (strncmp(a, "hang", 4) == 0) {
+        char *e;
+        const unsigned core = (unsigned)strtoul(a + 4, &e, 10);
+        const unsigned sec = (unsigned)strtoul(e, NULL, 10);
+        if (core == 0u || core >= SMP_MAX_CORES || sec == 0u || smp_boot_core(core) != 0) {
+            uart_printf("wdog hang <core 1..> <秒>\n");
+            return;
+        }
+        job_t *j = job_spawn(app_hang_step, (void *)(uintptr_t)sec, "wdog-hang");
+        if (j) job_pin_to_core(j, core);
+        uart_printf("wdog: core%u で %u 秒固まるジョブを入れた\n", core, sec);
+        return;
+    }
+    uart_printf("wdog: 固まったら終わる(L3)= %s、ワーカの上限 %u 秒、core0 の上限 60 秒(コマンドの最中 600 秒)、"
+                "固まった回数 %u、いま %s、systemd への通知 %s\n",
+                s_l3_exit ? "on" : "off", (unsigned)s_wdog_worker_s, s_wdog_events,
+                s_wdog_stuck ? "固まっている" : "正常", s_notify_sock ? s_notify_sock : "無し");
+}
+
 /*=================================================================
  * 監視スレッド。SIGINT / SIGTERM / SIGHUP と、各 PF の REQ / ERR 割り込みの eventfd を
  * poll で待つ。**装置にもネットワークの状態にも触らず、旗を立てるだけ。**
@@ -8933,8 +9082,9 @@ static void *app_watch_main(void *arg)
             if (s_err_fd[i] >= 0) { pf[n].fd = s_err_fd[i]; pf[n].events = POLLIN; n++; }
         }
         /* 終了を求めている間は、実行中のコマンドが中断の旗を飲み込んでも何度でも立て直す。 */
-        if (poll(pf, (nfds_t)n, s_app_stop_req ? 100 : -1) <= 0) {
+        if (poll(pf, (nfds_t)n, s_app_stop_req ? 100 : 1000) <= 0) {
             if (s_app_stop_req && s_shell_busy) g_uart_abort = 1;
+            app_watchdog_tick();   /* R6: ワーカ / core0 の固まり、終わらない終了の手順 */
             continue;
         }
         if (sfd >= 0 && (pf[0].revents & POLLIN)) {
@@ -9030,6 +9180,7 @@ static void app_hca_recover(unsigned pf, unsigned reason)
             H->gave_up++;
             uart_printf("[hca] %s: %u 秒に %u 回を超えた -- 作り直しを諦める(プロセスの起動し直しが要る)\n",
                         label, APP_HCA_WIN_MS / 1000u, APP_HCA_MAX_IN_WIN);
+            if (s_l3_exit) app_request_stop_code("HCA の作り直しを諦めた", 3);   /* R6: systemd に起動し直させる */
         }
         return;
     }
@@ -9173,11 +9324,15 @@ static void app_hca_fault(const char *a)
         const int rc = vfio_device_reset(s_slot[pf]);
         vfio_enable_bus_master(s_slot[pf]);
         uart_printf("hcafault: PF%u を FLR した(rc=%d)。監視が気付くのを待つ\n", pf, rc);
+    } else if (strncmp(a, "cmdto", 5) == 0) {
+        mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+        dev->cmd_drop = 2;
+        uart_printf("hcafault: PF%u の次の 2 回のコマンドのドアベルを鳴らさない(待ち切れ 2 回で作り直しへ)\n", pf);
     } else if (strncmp(a, "inject", 6) == 0) {
         s_hca[pf].inject = MLX5_HEALTH_INJECT;
         uart_printf("hcafault: PF%u の診断に「試験」を足した\n", pf);
     } else {
-        uart_printf("hcafault <pf0|pf1> flr|inject\n");
+        uart_printf("hcafault <pf0|pf1> flr|cmdto|inject\n");
     }
 }
 
@@ -9331,6 +9486,7 @@ static job_result_t app_eq_job_step(job_t *self)
 {
     static uint64_t s_last, s_last_hca;
     const uint64_t now = timer_now();
+    s_core0_beat = now;   /* R6 の監視: core0 が回っている印 */
     if (s_last_hca == 0 || now - s_last_hca >= (uint64_t)APP_HCA_POLL_MS * 1000000u) {
         s_last_hca = now;
         app_hca_watch();   /* R5: 致命的ならここで作り直す(全コアを止めて FLR から)*/
@@ -9363,6 +9519,10 @@ static void app_eq_job_start(void)
  * ===============================================================*/
 static void app_watch_start(void)
 {
+    /* R6: systemd の下で動かすとき(NOTIFY_SOCKET)と、固まったら終わる(VFIO_NVME_L3=1)。 */
+    s_notify_sock = getenv("NOTIFY_SOCKET");
+    const char *l3 = getenv("VFIO_NVME_L3");
+    if (l3 != NULL && strcmp(l3, "1") == 0) s_l3_exit = 1;
     for (int i = 0; i < 2; i++) {
         s_req_fd[i] = vfio_req_eventfd(s_slot[i]);
         s_err_fd[i] = vfio_err_eventfd(s_slot[i]);

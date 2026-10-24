@@ -839,7 +839,8 @@ static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t
     lay->status_own = MLX5_CMD_OWNER_HW;
     dma_wmb();
 
-    mlx5_write32(dev, MLX5_ISEG_CMD_DBELL, 1u << 0); // entry 0
+    if (dev->cmd_drop) dev->cmd_drop--;               /* 試験用(hcafault cmdto): 鳴らさずに待ち切れさせる */
+    else mlx5_write32(dev, MLX5_ISEG_CMD_DBELL, 1u << 0); // entry 0
 
     uint64_t start = timer_now();
     while (lay->status_own & MLX5_CMD_OWNER_HW) {

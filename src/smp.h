@@ -37,6 +37,8 @@ void smp_resume_workers(void);
 /* 待ちのループの中で止まる点(R5)。g_smp_halt_req が立っているときだけ呼ぶ。 */
 extern volatile int g_smp_halt_req;
 void smp_halt_point(void);
+/* ワーカのハートビート(R6 の監視)。戻り値 1 = 起きている。 */
+int smp_core_progress(unsigned core, uint64_t *hb);
 
 #if defined(__x86_64__)
 /* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**

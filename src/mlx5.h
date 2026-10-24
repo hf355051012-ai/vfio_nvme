@@ -160,6 +160,7 @@ typedef struct {
     uint64_t cmdq_dma;      // cmdq の DMA アドレス(R5: FW が覚えているかで FLR を見分ける)
     volatile uint8_t hca_dead; // R5: 致命的と判定した。コマンドを出さず、送信の空き待ちもすぐ抜ける
     uint32_t cmd_timeouts;  // 続けて待ち切れたコマンドの数(成功で 0 に戻す)
+    uint8_t  cmd_drop;      // 試験用(R6): 次の N 回のコマンドのドアベルを鳴らさない(待ち切れを起こす)
     uint32_t pdn;
     uint32_t mkey;
     mlx5_rxq_t rxq[MLX5_NUM_RXQ];  // RX キュー配列(旧 cqn/rqn/tirn/rq_*_cpu を集約)
