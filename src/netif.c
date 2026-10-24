@@ -980,6 +980,7 @@ int net_link_up(netif_t *ni)
  * 1 回の net_poll_all_and_dispatch() の中で、インターフェース 1 つから拾ったフレームの数を
  * 0 / 1 / 2-3 / 4-7 / 8-15 / 16-31 / 32-63 / 64(上限)に分けて数え、拾う前に待っていた CQE の
  * おおよその数(rx_pending)と、周回の中で使った時間(TSC)も数える。 */
+volatile int g_net_hw_dead;
 volatile uint32_t g_rxstat_on;
 typedef struct {
     uint64_t polls;            /* インターフェース 1 つを見た回数 */

@@ -156,6 +156,7 @@ static void app_hca_stat(const char *a);    /* `hcastat`(R5)*/
 static void app_hca_fault(const char *a);   /* `hcafault`(R5)*/
 static void app_wdog_cmd(const char *a);    /* `wdog`(R6)*/
 static void app_sd_notify(const char *msg); /* systemd への通知(R6)*/
+static void app_hca_detect(void);            /* HCA の診断(R5、監視スレッドから)*/
 static int s_mcpromisc_on = 1;               /* `mcpromisc` の最後の設定(HCA を作り直した後に流し直す)*/
 
 /*=================================================================
@@ -9082,9 +9083,15 @@ static void *app_watch_main(void *arg)
             if (s_err_fd[i] >= 0) { pf[n].fd = s_err_fd[i]; pf[n].events = POLLIN; n++; }
         }
         /* 終了を求めている間は、実行中のコマンドが中断の旗を飲み込んでも何度でも立て直す。 */
-        if (poll(pf, (nfds_t)n, s_app_stop_req ? 100 : 1000) <= 0) {
+        const int pr = poll(pf, (nfds_t)n, 100);
+        {   /* R5 の HCA の診断(100 ms ごと)と R6 の監視(1 秒ごと)。どちらも core0 が塞がっていても回る */
+            static uint64_t s_det, s_wd;
+            const uint64_t now = timer_now();
+            if (!s_app_stop_req && now - s_det >= 100000000ull) { s_det = now; app_hca_detect(); }
+            if (now - s_wd >= 1000000000ull) { s_wd = now; app_watchdog_tick(); }
+        }
+        if (pr <= 0) {
             if (s_app_stop_req && s_shell_busy) g_uart_abort = 1;
-            app_watchdog_tick();   /* R6: ワーカ / core0 の固まり、終わらない終了の手順 */
             continue;
         }
         if (sfd >= 0 && (pf[0].revents & POLLIN)) {
@@ -9163,6 +9170,10 @@ typedef struct {
     uint32_t win_count;
     int      stalled;
     unsigned inject;           /* hcafault で注入した理由 */
+    volatile unsigned pending;   /* 監視スレッドが見つけた理由(core0 が作り直したら 0 に戻す)*/
+    volatile unsigned now_reason;/* 監視スレッドの直近の診断 */
+    volatile int rebuilding;     /* 作り直しの最中(監視スレッドは装置を読まない。dev を 0 にしている間がある)*/
+    int deferred_logged;         /* 「待つ」の表示を 1 回の障害で 1 回だけ出す */
 } app_hca_t;
 static app_hca_t s_hca[2];
 static volatile int s_hca_recover = 1;
@@ -9186,6 +9197,7 @@ static void app_hca_recover(unsigned pf, unsigned reason)
     }
     uart_printf("[hca] %s: 作り直す(理由: %s)\n", label, mlx5_health_str(reason));
     dev->hca_dead = 1;
+    g_net_hw_dead = 1;
 
     /* 1. 全コアを止める */
     const unsigned left = smp_halt_workers(3000u);
@@ -9205,7 +9217,9 @@ static void app_hca_recover(unsigned pf, unsigned reason)
     const unsigned iseri = iscsi_iser_hca_lost(dev);
     const unsigned rsl = rshort_hca_lost(dev);
 
-    /* 3. FLR -> bring-up */
+    /* 3. FLR -> bring-up(この間は監視スレッドに読ませない。dev を 0 にしている間がある)*/
+    H->rebuilding = 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const int slot = s_slot[pf];
     const int frc = vfio_device_reset(slot);
     vfio_enable_bus_master(slot);
@@ -9223,13 +9237,19 @@ static void app_hca_recover(unsigned pf, unsigned reason)
         if (g_net_mt_cores > 1u && mlx5_set_rss_enable(dev, g_net_mt_cores) != 0) rc = -1;
         if (!s_mcpromisc_on) (void)mlx5_net_set_allmulti(0);
         mlx5_net_hca_reset_state(dev);
+        H->pending = 0;   /* 作り直すまでに監視スレッドが見つけた分は片付いた */
     }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    H->rebuilding = 0;
+    g_net_hw_dead = (s_dev0.hca_dead || s_dev1.hca_dead) ? 1 : 0;
 
     /* 5. 動かし直す */
     smp_resume_workers();
     const uint64_t ms = (timer_now() - t0) / 1000000u;
     H->last_ms = ms;
     if (rc != 0) {
+        dev->hca_dead = 1;   /* dev を 0 にしたので印も消えている。立て直す(次の周回でもう一度試す)*/
+        g_net_hw_dead = 1;
         H->failed++;
         uart_printf("[hca] %s: 作り直しに失敗(FLR=%d、bring-up=%d、%llu ms)\n", label, frc, rc, (unsigned long long)ms);
         return;
@@ -9242,15 +9262,23 @@ static void app_hca_recover(unsigned pf, unsigned reason)
                 dev->bringup_generation, frc, rs, isert, iseri, rsl);
 }
 
-static void app_hca_watch(void)
+/*=================================================================
+ * **診断は監視スレッドで行う**(100 ms ごと)。core0 はシェルのコマンド(自作がイニシエータのときのベンチなど)で
+ * 長く塞がることがあり、そこで診断すると、死んだ装置に向けた送信とコマンドの待ち切れでコマンドが止まったまま
+ * 誰も気付かない。診断は init segment の MMIO を読むだけなので、どのスレッドからでも読める。致命的なら
+ * すぐ「死んだ」印を立て(コマンドも送信の空き待ちも即座に抜ける)、作り直しは core0 に任せる。
+ * 作り直しの最中(dev を 0 にしている間がある)は読まない。
+ * コール元: app_watch_main()
+ * ===============================================================*/
+static void app_hca_detect(void)
 {
     for (unsigned pf = 0; pf < 2u; pf++) {
         mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
         app_hca_t *H = &s_hca[pf];
-        if (s_slot[pf] < 0) continue;
+        if (s_slot[pf] < 0 || H->rebuilding || dev->bar0_base == 0) continue;
         int stall = 0;
-        unsigned r = mlx5_health_poll(dev, &stall) | H->inject;
-        H->inject = 0;
+        const unsigned r = mlx5_health_poll(dev, &stall);
+        H->now_reason = r;
         if (stall != H->stalled) {
             H->stalled = stall;
             if (stall) {
@@ -9259,23 +9287,46 @@ static void app_hca_watch(void)
             }
         }
         if (!r) continue;
-        if (!dev->hca_dead) H->detected++;   /* 1 回の障害で 1 回だけ数える */
         H->reason_last = r;
-        /* **シェルのコマンドの途中では作り直さない**(core0 のコマンドが装置を使っている最中に作り直すと、
-         * 戻ったコマンドが古い QP を使い続ける)。死んだことにしてコマンドを早く終わらせ、戻ってから作り直す。 */
-        if (s_shell_busy && s_hca_recover) {
-            if (!dev->hca_dead) uart_printf("[hca] PF%u: 致命的(%s)-- シェルのコマンドが終わってから作り直す\n",
-                                            pf, mlx5_health_str(r));
+        if (!dev->hca_dead) {
+            H->detected++;   /* 1 回の障害で 1 回だけ数える */
             dev->hca_dead = 1;
-            H->inject |= (r & MLX5_HEALTH_INJECT);
-            continue;
+            g_net_hw_dead = 1;   /* 待ちのループを早く抜けさせる(NVMe/TCP のベンチなど)*/
+            uart_printf("[hca] PF%u: 致命的(%s)\n", pf, mlx5_health_str(r));
         }
+        H->pending |= r;
+    }
+}
+
+/* core0 の監視ジョブ: 監視スレッドが見つけたもの(と hcafault inject)を作り直す。 */
+static void app_hca_watch(void)
+{
+    for (unsigned pf = 0; pf < 2u; pf++) {
+        mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
+        app_hca_t *H = &s_hca[pf];
+        if (s_slot[pf] < 0) continue;
+        const unsigned r = H->pending | H->inject;
+        H->inject = 0;
+        if (!r) continue;
+        if ((r & MLX5_HEALTH_INJECT) && !dev->hca_dead) { H->detected++; H->reason_last = r; }
+        dev->hca_dead = 1;
+        g_net_hw_dead = 1;
         if (!s_hca_recover) {
-            if (!dev->hca_dead) uart_printf("[hca] PF%u: 致命的(%s)-- hcarecover off なので作り直さない\n",
-                                            pf, mlx5_health_str(r));
-            dev->hca_dead = 1;
+            if (!H->deferred_logged) uart_printf("[hca] PF%u: hcarecover off なので作り直さない\n", pf);
+            H->deferred_logged = 1;
+            H->pending = r;
             continue;
         }
+        /* **シェルのコマンドの途中では作り直さない**(core0 のコマンドが装置を使っている最中に作り直すと、
+         * 戻ったコマンドが古い QP を使い続ける)。死んだ印でコマンドを早く終わらせ、戻ってから作り直す。 */
+        if (s_shell_busy) {
+            if (!H->deferred_logged)
+                uart_printf("[hca] PF%u: 致命的(%s)-- シェルのコマンドが終わってから作り直す\n", pf, mlx5_health_str(r));
+            H->deferred_logged = 1;
+            H->pending = r;
+            continue;
+        }
+        H->deferred_logged = 0;
         app_hca_recover(pf, r);
     }
 }
@@ -9297,8 +9348,7 @@ static void app_hca_stat(const char *a)
     for (unsigned pf = 0; pf < 2u; pf++) {
         app_hca_t *H = &s_hca[pf];
         mlx5_dev_t *dev = pf ? &s_dev1 : &s_dev0;
-        int stall = 0;
-        const unsigned now = (s_slot[pf] >= 0) ? mlx5_health_poll(dev, &stall) : 0u;
+        const unsigned now = H->now_reason;   /* 監視スレッドの直近の診断 */
         uart_printf("  PF%u: 世代 %u %s 検出 %u / 作り直し 成功 %u・失敗 %u・諦め %u、直近 %llu ms(止めるまで %llu ms)"
                     "、直近の理由 %s、health_counter の停止 %u 回、いまの診断 %s\n",
                     pf, dev->bringup_generation, dev->hca_dead ? "死" : "生", H->detected, H->recovered,

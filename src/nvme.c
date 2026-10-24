@@ -1879,6 +1879,7 @@ int nvme_write_pipelined_run(nvme_ctx_t *ctx, uint32_t nsid, uint64_t lba,
 
     while (!timeout_ms(start, duration_ms)) {
         sim_delay_tick();  /* 2026-08-11、性能切り分け用の一時計装(smp.h参照) */
+        if (g_net_hw_dead) break;   /* HCA が死んだ(R5)。待っても進まないので打ち切る */
         /* 完了済みスロットを刈り取り、集計してから空ける。 */
         for (unsigned i = 0; i < NVME_IO_QDEPTH; i++) {
             if (s_pl_slots[i].in_use && s_pl_slots[i].done) {
@@ -1963,6 +1964,7 @@ int nvme_write_pipelined_run(nvme_ctx_t *ctx, uint32_t nsid, uint64_t lba,
     {
         uint64_t drain_start = timer_now();
         while (!timeout_ms(drain_start, NVME_IO_CMD_TIMEOUT_MS)) {
+            if (g_net_hw_dead) break;   /* HCA が死んだ(R5)。応答は来ない */
             int any_outstanding = 0;
             for (unsigned i = 0; i < NVME_IO_QDEPTH; i++) {
                 if (s_pl_slots[i].in_use && !s_pl_slots[i].done) {
@@ -2513,6 +2515,7 @@ int nvme_read_pipelined_run(nvme_ctx_t *ctx, uint32_t nsid, uint64_t lba,
 
     while (!timeout_ms(start, duration_ms)) {
         sim_delay_tick();  /* 2026-08-11、性能切り分け用の一時計装(smp.h参照) */
+        if (g_net_hw_dead) break;   /* HCA が死んだ(R5)。待っても進まないので打ち切る */
         /* 完了済みスロットを刈り取り、集計してから空ける。 */
         for (unsigned i = 0; i < NVME_IO_QDEPTH; i++) {
             if (rd->slots[i].in_use && rd->slots[i].done) {
@@ -2592,6 +2595,7 @@ int nvme_read_pipelined_run(nvme_ctx_t *ctx, uint32_t nsid, uint64_t lba,
     {
         uint64_t drain_start = timer_now();
         while (!timeout_ms(drain_start, NVME_IO_CMD_TIMEOUT_MS)) {
+            if (g_net_hw_dead) break;   /* HCA が死んだ(R5)。応答は来ない */
             int any_outstanding = 0;
             for (unsigned i = 0; i < NVME_IO_QDEPTH; i++) {
                 if (rd->slots[i].in_use && !rd->slots[i].done) {

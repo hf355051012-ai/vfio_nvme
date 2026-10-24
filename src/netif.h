@@ -376,6 +376,8 @@ int net_poll_all_and_dispatch(void);
  * **同じコネクションは必ず同じコアへ行く**ので、TCP の状態(s_conns[core])を
  * コアをまたいで触ることにはならない。 */
 extern volatile uint32_t g_net_mt_cores;
+/* HCA が死んだ(R5。作り直しを待っている)。送信も受信も進まないので、待ちのループはこれを見て早く抜ける。 */
+extern volatile int g_net_hw_dead;
 
 /* RSS の鍵と表の長さ(mlx5.c の TIR / RQT と同じ値)。 */
 #define NET_RSS_TABLE_SIZE 64u
