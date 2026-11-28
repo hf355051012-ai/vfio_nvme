@@ -1528,6 +1528,12 @@ volatile uint32_t g_nvmet_fair = 1u;
  * 残りを接続の送り残しに置いて次のコマンドへ進まずに順番を譲り、次の周回で続きを送る(下の push-run 参照)。
  * off が直す前の挙動(陰性対照。応答を送り切るまで tcp_short_wait() で窓を待ち、同じコアのほかの接続が止まる)。 */
 volatile uint32_t g_nvmet_tls_split = 1u;
+/* `nvmetexcl on|off`(既定 off)。on なら IO キューが動いている間も、同じコントローラの admin / ほかの IO キューの
+ * ジョブと同時に走らせない(affinity の排他を外さない)。off なら、IO キューが push 型で動き出したら排他を外し、
+ * 閉じたら戻す(iscsit がログインの間だけ排他するのと同じ)。**on が直す前の挙動**(陰性対照。`netmt 2` で
+ * 接続がコアに 3 本と 1 本に分かれると、1 本のコアのジョブが送信の窓待ちで step に居座るあいだ、もう一方の
+ * コアの 3 本が 1 本も回らず、TLS の読み出しが半分以下になった。SPEC 27.4)。効くのは次の接続から。 */
+volatile uint32_t g_nvmet_io_excl = 0u;
 /* TLS で続けて譲るのはここまで(窓の確認と再送は tcp_short_wait() の中でしか回らないため)。 */
 #define NVMET_TLS_YIELD_RUN_MAX 4096u
 /* コアごとの、TLS の IO キューを受け持って動いているジョブの数。**同じコアにもう 1 本居るときだけ譲る**
@@ -2377,6 +2383,7 @@ typedef struct {
     uint32_t          step_cmds_max;         /* 1 回の step で処理したコマンドの最大数(`nvmetqueues`)*/
     int               tls_core;              /* s_tls_io_jobs_on_core[] に数えたコア(-1 = 数えていない)*/
     int               io_core;               /* s_io_jobs_on_core[] に数えたコア(-1 = 数えていない)*/
+    void             *aff_key;               /* 接続を待つ間の排他の単位(admin と同じ。動き出したら外す)*/
 } nvmet_io_job_ctx_t;
 
 /* TLS の応答の送り残しの続きを送る。1 = まだ残る(呼び出し側は順番を譲る)、0 = 送り切った / 失敗。
@@ -2527,6 +2534,7 @@ static job_result_t nvmet_io_job_end(job_t *self, nvmet_io_job_ctx_t *jc, int cl
     /* 受け皿を握ったまま待っている途中で畳まれることがある(セッション終了、
      * Ctrl+C、accept 待ちタイムアウト)。**必ず取り下げる。** */
     nvmet_io_release_arm(jc);
+    job_set_affinity(self, jc->aff_key);   /* 次の接続を待つ間は admin と排他に戻す */
 
     if (jc->tls_core >= 0) {
         (void)__atomic_sub_fetch(&s_tls_io_jobs_on_core[jc->tls_core], 1u, __ATOMIC_ACQ_REL);
@@ -3540,6 +3548,10 @@ static job_result_t nvmet_io_job_step_impl(job_t *self)
             } else {
                 tcp_set_recv_upcall(&jc->io.tcp, nvmet_io_rx_upcall, jc);
             }
+            /* **動き出した IO キューは、admin / ほかの IO キューと排他しない**(`nvmetexcl`)。触るのは自分の接続と
+             * ready-ring だけで、コントローラ全体の数はコアごとか原子操作。排他したままだと、別のコアのジョブが
+             * step に居る間(送信の窓待ちなど)このコアのジョブが 1 本も回らない。 */
+            if (!g_nvmet_io_excl) job_set_affinity(self, NULL);
             if (jc->io_core < 0 && self->pinned_core >= 0 && self->pinned_core < (int)SMP_MAX_CORES) {
                 jc->io_core = self->pinned_core;
                 (void)__atomic_add_fetch(&s_io_jobs_on_core[jc->io_core], 1u, __ATOMIC_ACQ_REL);
@@ -4061,6 +4073,7 @@ int nvmet_job_start(nvmet_ctx_t *ctx, uint16_t port, netif_t *bound_ctx, const c
         ijc->stat_cmds = 0;
         ijc->tls_core  = -1;
         ijc->io_core   = -1;
+        ijc->aff_key   = bound_ctx;
         for (unsigned i = 0; i < NVMET_MAX_PENDING_WRITES; i++) {
             ijc->pending_writes[i].in_use = 0;
         }

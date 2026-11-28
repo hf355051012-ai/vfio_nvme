@@ -7778,6 +7778,15 @@ static void shell_dispatch(char *line, int s0, int s1)
         if (strncmp(p, "on", 2) == 0) g_nvmet_tls_split = 1u;
         else if (strncmp(p, "off", 3) == 0) g_nvmet_tls_split = 0u;
         uart_printf("tlssplit: %s\n", g_nvmet_tls_split ? "on" : "off");
+    } else if (strncmp(line, "nvmetexcl", 9) == 0) {
+        /* nvmetexcl [on|off] -- 動いている IO キューのジョブを、同じコントローラの admin / ほかの IO キューと
+         * 排他するか(既定 off = 動き出したら排他を外す)。**on が直す前の挙動**(陰性対照。`netmt 2` で接続が
+         * 3 本と 1 本に分かれると TLS の読み出しが半分以下になった。SPEC 27.4)。効くのは次の接続から。 */
+        const char *p = line + 9;
+        while (*p == ' ') p++;
+        if (strncmp(p, "on", 2) == 0) g_nvmet_io_excl = 1u;
+        else if (strncmp(p, "off", 3) == 0) g_nvmet_io_excl = 0u;
+        uart_printf("nvmetexcl: %s\n", g_nvmet_io_excl ? "on(動いている IO キューも排他)" : "off(動き出したら排他を外す)");
     } else if (strncmp(line, "nvmetqueues", 11) == 0) {
         /* nvmetqueues [N]
          *

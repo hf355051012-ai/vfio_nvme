@@ -102,6 +102,8 @@ extern volatile uint32_t g_nvmet_tx_yield;
 extern volatile uint32_t g_nvmet_fair;
 /* `tlssplit on|off`(既定 on)。TLS の大きい応答を、相手の窓が足りなければ途中で止めて次の周回で続きを送る。 */
 extern volatile uint32_t g_nvmet_tls_split;
+/* `nvmetexcl on|off`(既定 off)。on なら動いている IO キューも admin / ほかの IO キューと排他する(直す前)。 */
+extern volatile uint32_t g_nvmet_io_excl;
 
 /* 1 つのコントローラが同時に持てる IO キュー(= TCP コネクション)の本数の
  * **上限**。実際に何本広告するかは実行時に `g_nvmet_io_queues` で決める
