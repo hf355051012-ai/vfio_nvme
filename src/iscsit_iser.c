@@ -21,6 +21,7 @@
 #include "iscsi.h"
 #include "iscsi_text.h"
 #include "scsi.h"
+#include "dif.h"
 #include "rdma_cm.h"
 #include "mlx5_qp.h"
 #include "ib_mad.h"
@@ -66,6 +67,12 @@ typedef struct {
     uint8_t  issued;          /* RDMA_READ を出した(未発行なら rra_pend に居る)*/
     uint8_t  tmf_waited;      /* 待っている TMF の応答の数に入れた */
     uint32_t itt, edtl, total;
+    uint8_t *wdata;          /* 書き込みの先頭(終わったら保護情報を付ける)*/
+    uint8_t  sig1;           /* 署名 mkey を借りている(SIG_IDX / SIG_MAP / SIG_SENT。0 = 無し)*/
+    uint8_t  rcheck;         /* 読み出しを HCA に照合させる(完了を待って応答する)*/
+    uint8_t *rdata;          /* 読み出しの元(データだけを数えた位置)と長さ・相手の場所(rw_pend で待つ間)*/
+    uint32_t rn, rstag;
+    uint64_t rva;
     uint8_t  lun8[8];
     uint8_t  tx[ISERT_TX_BYTES] __attribute__((aligned(64)));
     uint8_t  buf[4096] __attribute__((aligned(64)));   /* INQUIRY などの応答 */
@@ -89,6 +96,8 @@ typedef struct {
     uint32_t      rra_inflight, rra_max;
     uint16_t      rra_pend[ISERT_TASKS];
     uint32_t      rra_pend_head, rra_pend_tail;
+    uint16_t      rw_pend[ISERT_TASKS];   /* 署名 mkey の空きを待つ読み出し(RDMA_WRITE)*/
+    uint32_t      rw_pend_head, rw_pend_tail;
     struct { uint64_t va; uint32_t stag, len; uint8_t *dst; } rd[ISERT_TASKS];
     /* ---- セッション ---- */
     uint8_t       ffp, login_started, logged_out, login_failed;
@@ -133,7 +142,14 @@ static __thread isert_t *s_cur = &s_iser[0];
 
 /* ---------------------------------------------------------------- 送信 */
 
-static int sq_room(void) { return (s_i.sq_tail - s_i.sq_head) + 4u < ISERT_SQ_RING; }
+/* 署名つきの RDMA は 1 回で 8 WQEBB を余分に使う(mlx5_qp_post_rdma_sig())ので、その分も数える。 */
+static uint32_t s_sig_wqebb;
+/* task.sig1 の中身: 署名 mkey の添字 + 1(下位 5 ビット)| SIG_MAP = 読み替えだけ(PI は CPU)|
+ * SIG_SENT = 応答を先に積んだ。RAM ディスクは 1 ブロック 520 バイトなので、RDMA は必ず署名 mkey を通す。 */
+#define SIG_IDX(v) ((int)((v) & 0x1Fu) - 1)
+#define SIG_MAP  0x40u
+#define SIG_SENT 0x80u
+static int sq_room(void) { return (s_i.sq_tail - s_i.sq_head) + s_sig_wqebb + 4u < ISERT_SQ_RING; }
 static int post_rx(unsigned slot);
 
 static void sq_push(uint8_t op, unsigned task)
@@ -424,14 +440,127 @@ static void cmdsn_plug(uint32_t sn)
     }
 }
 
+/* 書き込みの完了の保護情報: HCA が RDMA_READ の分を付けたなら、CPU は即時データの分だけ付ける。 */
+static void isert_write_dif(unsigned ti)
+{
+    isert_task_t *t = &s_i.task[ti];
+    if (!t->sig1) {
+        scsi_dif_written(t->wdata, t->total);
+        return;
+    }
+    const int map = (t->sig1 & SIG_MAP) != 0;
+    mlx5_sig_put(&s_i.cm.rc_qp, SIG_IDX(t->sig1));
+    t->sig1 = 0;
+    s_sig_wqebb -= 8u;
+    if (map) {   /* 読み替えだけで引いた: PI は CPU で全部 */
+        scsi_dif_written(t->wdata, t->total);
+        return;
+    }
+    const uint32_t imm = (uint32_t)(s_i.rd[ti].dst - t->wdata);
+    if (imm) scsi_dif_written(t->wdata, imm);
+    dif_stat_here()->hw_gen_blocks += (t->total - imm) / 512u;
+}
+
+/* 書き込みの残りを RDMA_READ で引く。RAM ディスク(1 ブロック 520 バイト)へ署名 mkey を通して置く
+ * (ブロックの境目に揃っていて ramdif on なら HCA が PI も付ける。そうでなければ読み替えだけで、PI は完了で CPU)。
+ * 戻り値: 0 = 出した / 1 = 署名 mkey が空いていない(呼び出し側が待つ)/ -1 = 失敗 */
 static int issue_read(unsigned ti)
 {
-    if (mlx5_qp_post_rdma_read(s_i.dev, &s_i.cm.rc_qp, s_i.rd[ti].dst, s_i.rd[ti].len,
-                               s_i.rd[ti].va, s_i.rd[ti].stag) != 0)
+    isert_task_t *t = &s_i.task[ti];
+    uint8_t *disk;
+    uint64_t lba0;
+    t->sig1 = 0;
+    if (scsi_dif_locate(t->wdata, &disk, &lba0) != 0) {
+        /* RAM ディスクではない(タスクの作業域など): ふつうの RDMA_READ */
+        if (mlx5_qp_post_rdma_read(s_i.dev, &s_i.cm.rc_qp, s_i.rd[ti].dst, s_i.rd[ti].len,
+                                   s_i.rd[ti].va, s_i.rd[ti].stag) != 0)
+            return -1;
+        sq_push(SQ_READ, ti);
+        s_i.rra_inflight++;
+        t->issued = 1;
+        return 0;
+    }
+    const uint32_t loff = (uint32_t)(s_i.rd[ti].dst - t->wdata);   /* wdata はブロックの先頭 */
+    const uint32_t b0 = loff / 512u, in = loff % 512u;
+    const uint32_t nblk = (in + s_i.rd[ti].len + 511u) / 512u;
+    const int gen = (g_dif_mode == DIF_MODE_ON && in == 0 && !(s_i.rd[ti].len & 511u));
+    const int si = mlx5_sig_get(s_i.dev, &s_i.cm.rc_qp);
+    if (si == -1) return 1;
+    if (si < 0) { uart_printf("[!] iser: この HCA は署名 mkey を使えない(RAM ディスクへ RDMA できない)\n"); return -1; }
+    if (mlx5_qp_post_rdma_sig(s_i.dev, &s_i.cm.rc_qp, si, gen ? MLX5_SIG_GEN : MLX5_SIG_MAP_READ,
+                              dif_blk(disk, lba0 + b0), nblk, (uint32_t)(lba0 + b0), gen ? 0u : in,
+                              s_i.rd[ti].len, s_i.rd[ti].va, s_i.rd[ti].stag) != 0) {
+        mlx5_sig_put(&s_i.cm.rc_qp, si);
         return -1;
+    }
+    t->sig1 = (uint8_t)((si + 1) | (gen ? 0u : SIG_MAP));
+    s_sig_wqebb += 8u;
     sq_push(SQ_READ, ti);
     s_i.rra_inflight++;
     s_i.task[ti].issued = 1;
+    return 0;
+}
+
+/* 読み出しのデータを RDMA_WRITE で送る(署名 mkey で RAM ディスクの 520 バイトを 512 バイトに読み替える。
+ * rcheck なら HCA が照合し、応答は完了で結果を見てから。そうでなければ応答を続けて積む)。
+ * 戻り値: 0 = 出した / 1 = 署名 mkey が空いていない / -1 = 失敗 */
+static int send_good(unsigned ti, uint32_t edtl, uint32_t scsi_len);
+static int issue_write(unsigned ti)
+{
+    isert_task_t *t = &s_i.task[ti];
+    uint8_t *disk;
+    uint64_t lba;
+    if (scsi_dif_locate(t->rdata, &disk, &lba) != 0) return -1;
+    const int si = mlx5_sig_get(s_i.dev, &s_i.cm.rc_qp);
+    if (si == -1) return 1;
+    if (si < 0) { uart_printf("[!] iser: この HCA は署名 mkey を使えない(RAM ディスクへ RDMA できない)\n"); return -1; }
+    const uint32_t nblk = (t->rn + 511u) / 512u;
+    if (mlx5_qp_post_rdma_sig(s_i.dev, &s_i.cm.rc_qp, si, t->rcheck ? MLX5_SIG_CHECK : MLX5_SIG_MAP_WRITE,
+                              dif_blk(disk, lba), nblk, (uint32_t)lba, 0u, t->rn, t->rva, t->rstag) != 0) {
+        mlx5_sig_put(&s_i.cm.rc_qp, si);
+        return -1;
+    }
+    s_sig_wqebb += 8u;
+    t->sig1 = (uint8_t)((si + 1) | (t->rcheck ? 0u : SIG_MAP));
+    sq_push(SQ_WRITE, ti);
+    s_i.reads++;
+    s_i.bytes_read += t->rn;
+    if (!t->rcheck || __builtin_expect(g_mlx5_sig_test & MLX5_SIGT_NOWAIT, 0)) {
+        /* 照合は済んでいる(CPU)か、試験(NOWAIT): 完了を待たずに応答を積む(SQ は投稿順)。 */
+        t->sig1 |= SIG_SENT;
+        return send_good(ti, t->edtl, t->total) < 0 ? -1 : 0;
+    }
+    return 0;
+}
+
+/* 署名 mkey が空いたら、待っている書き込み(RDMA_READ)と読み出し(RDMA_WRITE)を出す。戻り値 <0 = 畳む。 */
+static int isert_kick(void)
+{
+    while (s_i.rra_inflight < s_i.rra_max && s_i.rra_pend_head != s_i.rra_pend_tail) {
+        const unsigned nt = s_i.rra_pend[s_i.rra_pend_head % ISERT_TASKS];
+        if (s_i.task[nt].aborted) {   /* 出す前に捨てられた(TMF)。応答しない */
+            s_i.rra_pend_head++;
+            s_i.task[nt].in_use = 0;
+            s_i.rd[nt].len = 0;
+            continue;
+        }
+        const int rc = issue_read(nt);
+        if (rc == 1) break;
+        s_i.rra_pend_head++;
+        if (rc < 0) return -1;
+    }
+    while (s_i.rw_pend_head != s_i.rw_pend_tail) {
+        const unsigned nt = s_i.rw_pend[s_i.rw_pend_head % ISERT_TASKS];
+        if (s_i.task[nt].aborted) {
+            s_i.rw_pend_head++;
+            s_i.task[nt].in_use = 0;
+            continue;
+        }
+        const int rc = issue_write(nt);
+        if (rc == 1) break;
+        s_i.rw_pend_head++;
+        if (rc < 0) return -1;
+    }
     return 0;
 }
 
@@ -484,7 +613,10 @@ static int handle_scsi_cmd(const uint8_t *iser, const uint8_t *b, const uint8_t 
     }
     const unsigned lun = scsi_decode_lun(&b[ISCSI_OFF_LUN]);
     scsi_result_t r;
+    const int hw_dif = (g_dif_mode == DIF_MODE_ON);   /* 読み出しの照合を HCA に任せる(署名 mkey)*/
+    scsi_dif_defer_read(hw_dif);
     scsi_exec(lun, &b[ISCSI_CMD_OFF_CDB], t->buf, sizeof(t->buf), &r);
+    scsi_dif_defer_read(0);
     if (__builtin_expect(s_i.ua.any | s_i.neg.p.proto_level, 0)) {
         if (s_i.ua.any) (void)scsi_ua_apply(&s_i.ua, lun, &b[ISCSI_CMD_OFF_CDB], &r);
         if (s_i.neg.p.proto_level) scsi_inquiry_set_iscsi_level(&b[ISCSI_CMD_OFF_CDB], &r, s_i.neg.p.proto_level);
@@ -499,12 +631,36 @@ static int handle_scsi_cmd(const uint8_t *iser, const uint8_t *b, const uint8_t 
             }
             const uint32_t stag = iscsi_be32(&iser[16]);
             const uint64_t va = ((uint64_t)iscsi_be32(&iser[20]) << 32) | iscsi_be32(&iser[24]);
-            if (mlx5_qp_post_rdma_write(s_i.dev, &s_i.cm.rc_qp, r.data, n, va, stag) != 0) return -1;
-            sq_push(SQ_WRITE, (unsigned)ti);
-            s_i.reads++;
-            s_i.bytes_read += n;
+            uint8_t *disk;
+            uint64_t lba;
+            if (scsi_dif_locate(r.data, &disk, &lba) != 0) {
+                /* RAM ディスクではない(INQUIRY などの応答はタスクの作業域): ふつうの RDMA_WRITE で送り、
+                 * 完了を待たずに応答を積む(SQ は投稿順。nvmet_rdma.c と同じ)。 */
+                t->sig1 = 0;
+                if (mlx5_qp_post_rdma_write(s_i.dev, &s_i.cm.rc_qp, r.data, n, va, stag) != 0) return -1;
+                sq_push(SQ_WRITE, (unsigned)ti);
+                return send_good((unsigned)ti, t->edtl, r.len);
+            }
+            t->rdata = r.data;
+            t->rn = n;
+            t->rva = va;
+            t->rstag = stag;
+            t->total = r.len;
+            /* HCA に照合させるのはブロックの境目で終わるときだけ。そうでなければ CPU で照合してから送る
+             * (SCSI 層の照合は hw_dif のとき止めてある)。 */
+            t->rcheck = (uint8_t)(hw_dif && !(n & 511u));
+            if (hw_dif && !t->rcheck) {
+                const int dr = dif_load(disk, lba, (n + 511u) / 512u, NULL);
+                if (dr != DIF_OK) return send_check((unsigned)ti, SCSI_SK_ABORTED_COMMAND, 0x10u, dr == DIF_ERR_REF ? 0x03u : 0x01u, 0, 0);
+            }
+            const int rc = (s_i.rw_pend_head != s_i.rw_pend_tail) ? 1 : issue_write((unsigned)ti);
+            if (rc == 1) {   /* 署名 mkey が空くまで待つ(isert_kick())*/
+                s_i.rw_pend[s_i.rw_pend_tail++ % ISERT_TASKS] = (uint16_t)ti;
+                dif_stat_here()->sig_wait++;
+                return 0;
+            }
+            return rc;
         }
-        /* RDMA_WRITE の完了を待たずに応答を積む(SQ は投稿順。nvmet_rdma.c と同じ)。 */
         return send_good((unsigned)ti, t->edtl, r.len);
     }
     if (r.dir == SCSI_DIR_WRITE) {
@@ -521,11 +677,16 @@ static int handle_scsi_cmd(const uint8_t *iser, const uint8_t *b, const uint8_t 
             t->in_use = 0;
             return send_reject_cmd(ISCSI_REJECT_PROTOCOL_ERR, b);
         }
-        if (imm) memcpy(r.data, data, imm);
+        scsi_dif_busy(r.data, r.len);
+        if (imm) dif_lcopy_in(r.data, data, imm);   /* RAM ディスク(データだけを数えた位置、dif.h)*/
         t->total = r.len;
+        t->wdata = r.data;
         s_i.writes++;
         s_i.bytes_written += r.len;
-        if (imm == r.len) return send_good((unsigned)ti, t->edtl, r.len);
+        if (imm == r.len) {
+            scsi_dif_written(r.data, r.len);
+            return send_good((unsigned)ti, t->edtl, r.len);
+        }
         if (!(iser[0] & ISER_F_WSV)) {   /* 残りを引く先を教えてもらっていない */
             t->in_use = 0;
             return send_reject_cmd(ISCSI_REJECT_PROTOCOL_ERR, b);
@@ -540,11 +701,14 @@ static int handle_scsi_cmd(const uint8_t *iser, const uint8_t *b, const uint8_t 
         if (s_i.neg.p.tbsdo_set && !s_i.neg.p.tbsdo) s_i.rd[ti].va += imm;
         s_i.rd[ti].len = r.len - imm;
         s_i.rd[ti].dst = r.data + imm;
-        if (s_i.rra_inflight >= s_i.rra_max) {
+        int rc = 1;
+        if (s_i.rra_inflight < s_i.rra_max && s_i.rra_pend_head == s_i.rra_pend_tail)
+            rc = issue_read((unsigned)ti);
+        if (rc == 1) {   /* RDMA_READ の同時数か署名 mkey の空きを待つ(isert_kick())*/
             s_i.rra_pend[s_i.rra_pend_tail++ % ISERT_TASKS] = (uint16_t)ti;
             return 0;
         }
-        return issue_read((unsigned)ti);
+        return rc;
     }
     if (r.dir == SCSI_DIR_VERIFY) {
         /* データを比べる VERIFY は iSER では受けない(sd は投げない)。 */
@@ -822,6 +986,7 @@ static void session_reset(void)
     s_i.sq_head = s_i.sq_tail = 0;
     s_i.rra_inflight = 0;
     s_i.rra_pend_head = s_i.rra_pend_tail = 0;
+    s_i.rw_pend_head = s_i.rw_pend_tail = 0;
     memset(&s_i.lst, 0, sizeof(s_i.lst));
     s_i.hold_n = 0;
     for (unsigned i = 0; i < ISERT_HOLD_MAX; i++) s_i.hold[i].used = 0;
@@ -830,7 +995,8 @@ static void session_reset(void)
     s_i.xreq = 0;
     s_i.xcold = 0;
     memset(&s_i.ua, 0, sizeof(s_i.ua));
-    for (unsigned i = 0; i < ISERT_TASKS; i++) { s_i.task[i].in_use = 0; s_i.rd[i].len = 0; }
+    for (unsigned i = 0; i < ISERT_TASKS; i++) { s_i.task[i].in_use = 0; s_i.task[i].sig1 = 0; s_i.rd[i].len = 0; }
+    s_sig_wqebb = 0;
 }
 
 static int arm_cm(void)
@@ -947,6 +1113,27 @@ static job_result_t isert_step(job_t *self)
                 s_i.sq_head++;
                 if (op == SQ_SEND_FREE) {
                     s_i.task[ti].in_use = 0;
+                } else if (op == SQ_WRITE) {
+                    isert_task_t *wt = &s_i.task[ti];
+                    if (wt->sig1) {
+                        /* HCA に照合させた読み出し: 結果を見てから応答する。 */
+                        const int si = SIG_IDX(wt->sig1);
+                        const int sent = (wt->sig1 & SIG_SENT) != 0;   /* 応答は積んである */
+                        const int map = (wt->sig1 & SIG_MAP) != 0;
+                        wt->sig1 = 0;
+                        s_sig_wqebb -= 8u;
+                        dif_stat_t *ds = dif_stat_here();
+                        if (!map) ds->hw_chk_blocks += wt->total / 512u;
+                        const int bad = mlx5_sig_take_err(&s_i.cm.rc_qp, si);
+                        mlx5_sig_put(&s_i.cm.rc_qp, si);
+                        if (isert_kick() < 0) { conn_down("待っていた RDMA を出せない"); return JOB_WAITING; }
+                        if (sent) { if (bad && !map) ds->hw_err++; continue; }
+                        int rc;
+                        if (wt->aborted) { wt->in_use = 0; rc = 0; }
+                        else if (bad) { ds->hw_err++; rc = send_check(ti, SCSI_SK_ABORTED_COMMAND, 0x10u, 0x01u, 0, 0); }
+                        else rc = send_good(ti, wt->edtl, wt->total);
+                        if (rc < 0) { conn_down("応答を送れない"); return JOB_WAITING; }
+                    }
                 } else if (op == SQ_SEND_LOGIN) {
                     s_i.login_busy = 0;
                     if (s_i.login_failed) {
@@ -959,6 +1146,11 @@ static job_result_t isert_step(job_t *self)
                     s_i.rra_inflight--;
                     s_i.rd[ti].len = 0;
                     if (s_i.task[ti].aborted) {
+                        if (s_i.task[ti].sig1) {
+                            mlx5_sig_put(&s_i.cm.rc_qp, SIG_IDX(s_i.task[ti].sig1));
+                            s_i.task[ti].sig1 = 0;
+                            s_sig_wqebb -= 8u;
+                        }
                         /* 捨てたタスクには応答しない。TMF の応答がこの RDMA_READ の終わりを待っていれば、
                          * 最後の 1 つで応答する(handle_tmf())。 */
                         s_i.task[ti].in_use = 0;
@@ -974,19 +1166,11 @@ static job_result_t isert_step(job_t *self)
                                 if (s_i.tmf_cold) { s_i.logged_out = 1; s_i.t_logout = timer_now(); }
                             }
                         }
-                    } else if (send_good(ti, s_i.task[ti].edtl, s_i.task[ti].total) < 0) {
+                    } else if ((isert_write_dif(ti), send_good(ti, s_i.task[ti].edtl, s_i.task[ti].total)) < 0) {
                         conn_down("応答を送れない");
                         return JOB_WAITING;
                     }
-                    while (s_i.rra_inflight < s_i.rra_max && s_i.rra_pend_head != s_i.rra_pend_tail) {
-                        const unsigned nt = s_i.rra_pend[s_i.rra_pend_head++ % ISERT_TASKS];
-                        if (s_i.task[nt].aborted) {   /* 出す前に捨てられた(TMF)。応答しない */
-                            s_i.task[nt].in_use = 0;
-                            s_i.rd[nt].len = 0;
-                            continue;
-                        }
-                        if (issue_read(nt) != 0) { conn_down("RDMA_READ を出せない"); return JOB_WAITING; }
-                    }
+                    if (isert_kick() < 0) { conn_down("RDMA_READ を出せない"); return JOB_WAITING; }
                 }
                 continue;
             }
@@ -1058,6 +1242,11 @@ int iscsit_iser_start(mlx5_dev_t *dev, const char *self_label, const uint8_t pee
                       unsigned core)
 {
     if (inst >= ISERT_INSTANCES) return -1;
+    if (!dev->sho) {
+        /* RAM ディスクは 1 ブロック 520 バイト(dif.h)で、RDMA は署名 mkey で 512 バイトに読み替える。 */
+        uart_printf("[!] iser: %s の HCA は署名のオフロード(sho)を持たないので、RAM ディスクへ RDMA できない\n", self_label);
+        return -1;
+    }
     s_cur = &s_iser[inst];
     if (s_i.started) {
         uart_printf("iser: %s では既に起動済み\n", self_label);

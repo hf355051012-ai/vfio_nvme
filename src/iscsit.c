@@ -21,6 +21,7 @@
 #include "uart.h"
 #include "crc32c.h"
 #include "scsi.h"
+#include "dif.h"
 #include "iscsi_pdu.h"
 #include "iscsi_chap.h"
 #include "crypto.h"
@@ -1150,11 +1151,15 @@ static int start_write(iscsit_conn_t *c, const uint8_t *cmd, const scsi_result_t
     if (imm > total || imm > c->neg.p.first_burst || (imm && !c->neg.p.immediate_data))
         return send_reject_cmd(c, ISCSI_REJECT_PROTOCOL_ERR, cmd);
     int mis = 0;
+    if (!verify) scsi_dif_busy(dst, total);
     if (imm) {
         if (verify) mis = scsi_verify_cmp(r, 0, c->data, imm);
-        else memcpy(dst, c->data, imm);
+        else dif_lcopy_in(dst, c->data, imm);   /* RAM ディスク(データだけを数えた位置、dif.h)*/
     }
-    if (imm == total) return finish_data_out(c, itt, edtl, total, 0, verify, mis);
+    if (imm == total) {
+        if (!verify) scsi_dif_written(dst, total);
+        return finish_data_out(c, itt, edtl, total, 0, verify, mis);
+    }
     iscsit_task_t *t = NULL;
     for (unsigned i = 0; i < ISCSIT_MAX_TASKS; i++) {
         if (!c->task[i].in_use) { t = &c->task[i]; t->ttt = i | ((uint32_t)(++c->task_gen) << 16); break; }
@@ -1372,6 +1377,7 @@ static int handle_data_out(iscsit_conn_t *c)
     }
     if (t->got < t->total) return send_r2t(c, t);
     t->in_use = 0;
+    if (!t->verify) scsi_dif_written(t->dst, t->total);
     return finish_data_out(c, t->itt, t->edtl, t->total, t->r2tsn, t->verify, t->miscompare);
 }
 
@@ -1658,7 +1664,7 @@ static int rx_step(iscsit_conn_t *c)
         ready = rx_next_after(c, PH_PAD);
         break;
     case PH_DDGST: {
-        uint32_t crc = crc32c(0xFFFFFFFFu, c->data_dst, c->dlen);
+        uint32_t crc = dif_lcrc32c(0xFFFFFFFFu, c->data_dst, c->dlen);   /* RAM ディスクでもよい(dif.h)*/
         if (c->dpad != c->dlen) crc = crc32c(crc, c->pad, c->dpad - c->dlen);
         if (~crc != iscsi_get_le32(c->dgst)) {
             /* RFC 7143 7.8: データダイジェストが合わない PDU には Reject(Data Digest Error)で答えて

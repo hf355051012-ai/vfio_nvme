@@ -15,6 +15,7 @@
 #include "smp.h"
 #include "pmtu.h"
 #include "crypto.h"   /* ISN と一時ポートの鍵付きハッシュ(RFC 6528 / RFC 6056)*/
+#include "dif.h"      /* RAM ディスク(1 ブロック 520 バイト)の論理位置の写し */
 
 uint64_t g_tcp_copy2_ns = 0, g_tcp_copy2_bytes = 0;
 uint64_t g_tcp_copy3_ns = 0, g_tcp_copy3_bytes = 0;
@@ -5737,20 +5738,28 @@ static int tcp_send_async_enqueue(tcp_conn_t *conn, tcp_priv_t *priv,
 
     if(ts_log_mode()&0x1) ts_log(TS_MK(TS_FILE_TCP, TS_FUNC_tcp_send_async_enqueue, 0), tcp_conn_arg(conn, len));
 
+    unsigned slot_idx = (priv->async_head + priv->async_count) % priv->async_cap;
+    tcp_async_slot_t *slot = tcp_async_slot_at(priv, conn->owner_core, slot_idx);
+
+    /* コピー版は、先に再送スロットへ写してからそこから送る。RAM ディスク(1 ブロック 520 バイト、
+     * データだけを数えた位置。dif.h)はそのままでは NIC に読ませられないので、ゼロコピーを頼まれても
+     * PI を飛ばして写す。 */
+    const void *from = buf;
+    if (is_ref && dif_region_of(buf)) is_ref = 0;
+    if (!is_ref) {
+        dif_lcopy_out(slot->buf, buf, len);
+        from = slot->buf;
+    }
     int rc = use_lso
-        ? tcp_send_segment_lso(conn, priv, buf, len)
-        : tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, buf, len);
+        ? tcp_send_segment_lso(conn, priv, from, len)
+        : tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, from, len);
     if (rc != 0) {
         return -1;
     }
 
-    unsigned slot_idx = (priv->async_head + priv->async_count) % priv->async_cap;
-    tcp_async_slot_t *slot = tcp_async_slot_at(priv, conn->owner_core, slot_idx);
-
     if (is_ref) {
         slot->ref = (const uint8_t *)buf;
     } else {
-        volatile_fast_copy(slot->buf, buf, len);
         slot->ref = 0;
     }
     slot->seq     = seq;
@@ -5866,9 +5875,10 @@ static int tcp_send_async_short3(tcp_conn_t *conn, tcp_priv_t *priv,
      * スロットへ写す必要がある。 */
     unsigned slot_idx = (priv->async_short_head + priv->async_short_count) % g_tcp_async_short_cap;
     tcp_async_short_slot_t *slot = &priv->async_short_slots[slot_idx];
-    volatile_fast_copy(slot->buf, buf, len);
-    if (len2 > 0) volatile_fast_copy(slot->buf + len, buf2, len2);
-    if (len3 > 0) volatile_fast_copy(slot->buf + len + len2, buf3, len3);
+    /* 断片が RAM ディスク(データだけを数えた位置)なら PI を飛ばして写す(dif.h)。 */
+    dif_lcopy_out(slot->buf, buf, len);
+    if (len2 > 0) dif_lcopy_out(slot->buf + len, buf2, len2);
+    if (len3 > 0) dif_lcopy_out(slot->buf + len + len2, buf3, len3);
 
     if (tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, slot->buf, total) != 0) {
         return -1;
@@ -6297,9 +6307,10 @@ static int tcp_recv_internal(tcp_conn_t *conn, void *buf, uint32_t maxlen, uint3
             uint64_t cpt0 = timer_now();
             uint32_t first_len = TCP_RX_BUF_SIZE - priv->rx_read;
             if (first_len > n) first_len = n;
-            volatile_fast_copy(vout, &priv->rx_buf[priv->rx_read], first_len);
+            /* 行き先が RAM ディスク(データだけを数えた位置)なら PI を飛ばして写す(dif.h)。 */
+            dif_lcopy_in(vout, &priv->rx_buf[priv->rx_read], first_len);
             if (first_len < n) {
-                volatile_fast_copy(vout + first_len, &priv->rx_buf[0], n - first_len);
+                dif_lcopy_in(vout + first_len, &priv->rx_buf[0], n - first_len);
             }
             g_tcp_copy3_ns    += get_ns_from(cpt0);
             g_tcp_copy3_bytes += n;

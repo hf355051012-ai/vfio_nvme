@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include "nvmet_tcp.h"
+#include "dif.h"
 #include "nvme_tcp_pdu.h"
 #include "net.h"
 #include "uart.h"
@@ -115,17 +116,14 @@ static int nvmet_tcp_tx_put(nvmet_tcp_conn_t *c, const void *p1, uint32_t l1,
     if (c->tx_batch_len + need > NVMET_TCP_TX_BATCH_MAX) {
         if (nvmet_tcp_tx_flush(c) != 0) return -1;
     }
-    volatile_fast_copy((volatile uint8_t *)&c->tx_batch[c->tx_batch_len],
-                        (const volatile uint8_t *)p1, l1);
+    dif_lcopy_out(&c->tx_batch[c->tx_batch_len], p1, l1);   /* RAM ディスクなら PI を飛ばして(dif.h)*/
     c->tx_batch_len += l1;
     if (l2 != 0u) {
-        volatile_fast_copy((volatile uint8_t *)&c->tx_batch[c->tx_batch_len],
-                            (const volatile uint8_t *)p2, l2);
+        dif_lcopy_out(&c->tx_batch[c->tx_batch_len], p2, l2);
         c->tx_batch_len += l2;
     }
     if (l3 != 0u) {
-        volatile_fast_copy((volatile uint8_t *)&c->tx_batch[c->tx_batch_len],
-                            (const volatile uint8_t *)p3, l3);
+        dif_lcopy_out(&c->tx_batch[c->tx_batch_len], p3, l3);
         c->tx_batch_len += l3;
     }
     return 0;
@@ -318,7 +316,7 @@ int nvmet_tcp_verify_ddgst(const nvmet_tcp_conn_t *c,
                             const uint8_t got[4])
 {
     if (!c->ddgst || len == 0) return 0;
-    return nvmet_tcp_check_ddgst_crc(c, crc32c(0xFFFFFFFFu, data, len), got);
+    return nvmet_tcp_check_ddgst_crc(c, dif_lcrc32c(0xFFFFFFFFu, data, len), got);   /* RAM ディスクでもよい */
 }
 
 /*=================================================================
@@ -629,8 +627,7 @@ int nvmet_tcp_send_c2h(nvmet_tcp_conn_t *c, uint16_t cid, const nvme_cqe_t *cqe,
 
         nvmet_tcp_append_hdgst(c, s_c2h_buf, NVME_TCP_DATA_PDU_LEN);
 
-        volatile_fast_copy((volatile uint8_t *)&s_c2h_buf[data_off],
-                            (const volatile uint8_t *)(src + sent), chunk);
+        dif_lcopy_out(&s_c2h_buf[data_off], src + sent, chunk);   /* RAM ディスクなら PI を飛ばして(dif.h)*/
 
         /* データダイジェスト(有効かつchunk>0なら4バイト付加、2026-07-25追加)。 */
         nvmet_tcp_append_ddgst(c, s_c2h_buf, data_off, chunk);
@@ -718,7 +715,7 @@ int nvmet_tcp_send_c2h_async(nvmet_tcp_conn_t *c, uint16_t cid,
         }
         if (dd) {
             uint8_t d[4];
-            wr32le(d, ~crc32c(0xFFFFFFFFu, src, dlen));
+            wr32le(d, ~dif_lcrc32c(0xFFFFFFFFu, src, dlen));
             if (nvmet_tls_send(c->tls, &c->tcp, d, 4u, NULL, 0) != 0) return -1;
         }
         goto sent;
@@ -737,7 +734,7 @@ int nvmet_tcp_send_c2h_async(nvmet_tcp_conn_t *c, uint16_t cid,
     if (g_nvmet_tcp_coalesce &&
         (uint32_t)NVME_TCP_DATA_PDU_LEN + hd + dlen + dd <= TCP_ASYNC_SHORT_SLOT_BYTES) {
         uint8_t dg[4];
-        if (dd) wr32le(dg, ~crc32c(0xFFFFFFFFu, src, dlen));  /* 最終反転 */
+        if (dd) wr32le(dg, ~dif_lcrc32c(0xFFFFFFFFu, src, dlen));  /* 最終反転 */
         if (nvmet_tcp_tx_put(c, hdr, (uint32_t)NVME_TCP_DATA_PDU_LEN + hd,
                              src, dlen, dd ? dg : NULL, dd) != 0) {
             uart_printf("[!] NVMe/TCP target: C2HData非同期送信失敗 (cid=%u)\n", cid);
@@ -766,7 +763,7 @@ int nvmet_tcp_send_c2h_async(nvmet_tcp_conn_t *c, uint16_t cid,
 
     if (dd) {
         uint8_t d[4];
-        wr32le(d, ~crc32c(0xFFFFFFFFu, src, dlen));  /* 最終反転 */
+        wr32le(d, ~dif_lcrc32c(0xFFFFFFFFu, src, dlen));  /* 最終反転 */
         if (tcp_send_async(&c->tcp, d, 4u) < 0) {
             uart_printf("[!] NVMe/TCP target: C2HDataダイジェスト送信失敗 (cid=%u)\n", cid);
             return -1;

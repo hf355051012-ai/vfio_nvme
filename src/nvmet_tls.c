@@ -2,6 +2,10 @@
 #include "nvmet_tls.h"
 #include "nvmet.h"
 #include "uart.h"
+#include "dif.h"
+#include "smp.h"
+/* RAM ディスクの平文を集める作業域(コア x 断片。pq_drain())*/
+static uint8_t s_tls_gather[SMP_MAX_CORES][2][TLS13_PLAIN_MAX];
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,7 +283,7 @@ int nvmet_tls_recv(nvmet_tls_conn_t *s, tcp_conn_t *tcp, uint8_t *dst, uint32_t 
     }
     uint32_t take = (uint32_t)(s->applen - s->apphead);
     if (take > max) take = max;
-    memcpy(dst, s->app + s->apphead, take);
+    dif_lcopy_in(dst, s->app + s->apphead, take);   /* 行き先が RAM ディスクなら PI を飛ばして(dif.h)*/
     s->apphead += take;
     s->rx_bytes += take;
     return (int)take;
@@ -345,7 +349,7 @@ static int pq_push(nvmet_tls_conn_t *s, const uint8_t *p, uint32_t len, int copy
     if (s->pq_n >= NVMET_TLS_PQ_N) return -1;
     if (copy) {
         if ((uint32_t)s->pq_buf_used + len > NVMET_TLS_PQ_BUF) return -1;
-        memcpy(&s->pq_buf[s->pq_buf_used], p, len);
+        dif_lcopy_out(&s->pq_buf[s->pq_buf_used], p, len);
         p = &s->pq_buf[s->pq_buf_used];
         s->pq_buf_used = (uint16_t)(s->pq_buf_used + len);
     }
@@ -387,6 +391,15 @@ static int pq_drain(nvmet_tls_conn_t *s, tcp_conn_t *tcp, int allow) {
         if (allow && !can_send_now(tcp, rl_want)) {
             s->ptx_parts++;
             return 1;
+        }
+        /* RAM ディスク(1 ブロック 520 バイト、データだけを数えた位置。dif.h)の断片は、PI を飛ばして
+         * 平文を集めてから封をする(暗号化はポインタを直に読むため)。 */
+        for (unsigned k = 0; k < nq; k++) {
+            if (q[k] && dif_region_of(q[k])) {
+                uint8_t *g = s_tls_gather[smp_core_index() % SMP_MAX_CORES][k];
+                dif_lcopy_out(g, q[k], ql[k]);
+                q[k] = g;
+            }
         }
         /* **暗号化の出力を TCP の再送スロットへ直接書く**(段階 G)。平文をレコード用
          * バッファへ写す 1 回と、レコードをスロットへ写す 1 回が無くなる。 */
@@ -454,7 +467,7 @@ static int tls_send(nvmet_tls_conn_t *s, tcp_conn_t *tcp, const void *p1, uint32
         if (s->pq[ik].p >= b1 && s->pq[ik].p < b1 + l1) {
             const uint32_t len = s->pq[ik].len;
             if ((uint32_t)s->pq_buf_used + len > NVMET_TLS_PQ_BUF) return pq_drain(s, tcp, 0);
-            memcpy(&s->pq_buf[s->pq_buf_used], s->pq[ik].p, len);
+            dif_lcopy_out(&s->pq_buf[s->pq_buf_used], s->pq[ik].p, len);
             s->pq[ik].p = &s->pq_buf[s->pq_buf_used];
             s->pq_buf_used = (uint16_t)(s->pq_buf_used + len);
         }

@@ -12,8 +12,9 @@
 /* mlx5.h(board.h 等を引き込むので include せず)の x86 分岐と同じ宣言。 */
 uint64_t mlx5_dma_addr(const volatile void *cpu_ptr);
 
-/* プール総サイズ = 256MB = 128 × 2MB hugepage(§5、hugepages を 128 枚予約済み)。 */
-#define DMA_POOL_SIZE   (512ull * 1024ull * 1024ull)
+/* プール総サイズ。NVMe-oF RDMA の RAM ディスクは 1 ブロック 520 バイト(dif.h)で 1 つ 260MB、
+ * 常駐ターゲット(slot0)とループバック用(slot1)の 2 つ + QP のバッファが収まる大きさにする。 */
+#define DMA_POOL_SIZE   (640ull * 1024ull * 1024ull)
 
 /* IOVA 割り当て起点(低位、IOMMU の IOVA 幅に確実に収まる)。 */
 #define DMA_IOVA_BASE   0x100000000ull

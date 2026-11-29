@@ -9,6 +9,7 @@
 #include "crc32c.h"
 #include "nvmet_tls.h"
 #include "nvmet_pr.h"
+#include "dif.h"
 #include <string.h>
 
 int g_nvmet_force_pull = 0;
@@ -82,6 +83,14 @@ static unsigned nvmet_io_queues_cap(void)
 #define NVMET_SC_CMD_SEQ_ERROR 0x8018u      /* SC=0x0C Command Sequence Error + DNR */
 #define NVMET_SC_CMD_SIZE_LIMIT 0x8306u     /* SCT=1 SC=0x83 Command Size Limit Exceeded + DNR(Copy の上限超え)*/
 #define NVMET_SC_COMPARE_FAILED 0x850Au     /* SCT=2 SC=0x85 Compare Failure + DNR */
+#define NVMET_SC_GUARD_CHECK   0x8504u      /* SCT=2 SC=0x82 End-to-end Guard Check Error + DNR */
+#define NVMET_SC_REFTAG_CHECK  0x8508u      /* SCT=2 SC=0x84 End-to-end Reference Tag Check Error + DNR */
+
+/* RAM ディスクの保護情報の照合の結果(dif.h)を CQE の status にする。 */
+static inline uint16_t nvmet_dif_status(int rc)
+{
+    return (uint16_t)(rc == DIF_ERR_REF ? NVMET_SC_REFTAG_CHECK : NVMET_SC_GUARD_CHECK);
+}
 
 /* Copy の上限(Identify Namespace の MSSRL / MCL / MSRC で広告する)。範囲の一覧は
  * Dataset Management と同じ置き場(4096 バイト)に受けるので、32 バイト x 128 = 4096 で
@@ -2110,7 +2119,9 @@ static int nvmet_zero_lba_range(nvmet_ns_t *ns, uint64_t slba, uint64_t nlb)
     /* **範囲外は必ずここで止める。** RAM ディスクなので、はみ出した書き込みは
      * そのまま隣のメンバ(別の名前空間や id_ctrl)のメモリ破壊になる。 */
     if (slba > ns->lba_count || nlb > ns->lba_count - slba) return -1;
-    volatile_fast_zero(&ns->disk[slba * NVMET_LBA_SIZE], (size_t)nlb * NVMET_LBA_SIZE);
+    dif_lzero(&ns->disk[slba * NVMET_LBA_SIZE], (uint64_t)nlb * NVMET_LBA_SIZE);   /* データだけ(dif.h)*/
+    if (g_dif_mode)
+        dif_set_zero(ns->disk, slba, nlb);
     return 0;
 }
 
@@ -2183,7 +2194,7 @@ static uint16_t nvmet_compare_status(nvmet_ctx_t *ctx, const uint8_t *sqe, const
      * データが無ければ黙って一致を返さずエラーにする。 */
     if (data == NULL || dlen == 0) return (uint16_t)NVMET_SC_INVALID_FIELD;
     if (dlen < nlb * NVMET_LBA_SIZE) return (uint16_t)NVMET_SC_SGL_LEN_INVALID;
-    if (memcmp(&ns->disk[slba * NVMET_LBA_SIZE], data, (size_t)nlb * NVMET_LBA_SIZE) != 0) {
+    if (dif_lmemcmp(&ns->disk[slba * NVMET_LBA_SIZE], data, (uint32_t)(nlb * NVMET_LBA_SIZE)) != 0) {
         return (uint16_t)NVMET_SC_COMPARE_FAILED;
     }
     return 0;
@@ -2245,8 +2256,7 @@ static uint16_t nvmet_copy_apply(nvmet_ctx_t *ctx, nvmet_ns_t *ns, const nvme_sq
         const uint8_t *r = &ranges[i * NVME_COPY_RANGE_LEN];
         const uint64_t slba = rd64le(&r[NVME_COPY_OFF_SLBA]);
         const uint32_t nlb  = (uint32_t)rd16le(&r[NVME_COPY_OFF_NLB]) + 1u;
-        memmove(&ns->disk[dst * NVMET_LBA_SIZE], &ns->disk[slba * NVMET_LBA_SIZE],
-                (size_t)nlb * NVMET_LBA_SIZE);
+        dif_copy_blocks(ns->disk, dst, slba, nlb);   /* 520 バイトのブロックを PI ごと写す(dif.h)*/
         dst += nlb;
     }
     *total = sum;
@@ -2778,6 +2788,8 @@ static void nvmet_io_dispatch_cmd(nvmet_io_job_ctx_t *jc, const uint8_t *hdr_buf
         uint64_t slba    = (uint64_t)rd32le(&sqe.cdw10) | ((uint64_t)rd32le(&sqe.cdw11) << 32);
         uint32_t nlb     = (rd32le(&sqe.cdw12) & 0xFFFFu) + 1u;
         uint64_t end_lba = slba + nlb;
+        int dif_rc;
+        uint64_t dif_bad = 0;
         ts_log(TS_MK(TS_FILE_NVMET, TS_FUNC_nvmet_io_dispatch_cmd, 1), nlb * NVMET_LBA_SIZE);
         dcs->err_lba = slba;
 
@@ -2789,6 +2801,10 @@ static void nvmet_io_dispatch_cmd(nvmet_io_job_ctx_t *jc, const uint8_t *hdr_buf
             uart_printf("[!] nvmet: Read転送量がMDTS超過 (slba=%u nlb=%u)\n",
                         (uint32_t)slba, nlb);
             nvmet_build_cqe(ctx, &cqe, cid, 0u, (uint16_t)NVMET_SC_GENERIC_ERROR);
+            nvmet_tcp_send_resp(&jc->io, &cqe);
+        } else if ((dif_rc = dif_load(ns->disk, slba, nlb, &dif_bad)) != DIF_OK) {
+            dcs->err_lba = dif_bad;
+            nvmet_build_cqe(ctx, &cqe, cid, 0u, nvmet_dif_status(dif_rc));
             nvmet_tcp_send_resp(&jc->io, &cqe);
         } else {
             nvmet_core_stat_t *cs = &ctx->stat[nvmet_stat_slot()];
@@ -2821,6 +2837,7 @@ static void nvmet_io_dispatch_cmd(nvmet_io_job_ctx_t *jc, const uint8_t *hdr_buf
                 cs->write_incapsule++;
                 cs->write_bytes += write_len;   /* SMART の data_units_written */
                 cs->write_cmds++;
+                dif_store(ns->disk, slba, nlb);
                 nvmet_build_cqe(ctx, &cqe, cid, 0u, 0);
             } else {
                 uart_printf("[!] nvmet: Write範囲外/過大 (slba=%u nlb=%u)\n", (uint32_t)slba, nlb);
@@ -2849,6 +2866,7 @@ static void nvmet_io_dispatch_cmd(nvmet_io_job_ctx_t *jc, const uint8_t *hdr_buf
                 jc->pending_writes[slot].write_len = write_len;
                 jc->pending_writes[slot].received  = 0;
                 jc->pending_writes[slot].disk      = ns->disk;
+                dif_busy(ns->disk, slba, nlb);
 
                 uint32_t max_h2c = nvmet_tcp_max_h2c_data(&jc->io);
                 uint32_t round   = (write_len > max_h2c) ? max_h2c : write_len;
@@ -2997,6 +3015,7 @@ static void nvmet_io_dispatch_h2c(nvmet_io_job_ctx_t *jc, int h2c_slot,
         }
     } else {
         nvme_cqe_t cqe;
+        dif_store(pw->disk, pw->slba, pw->write_len / NVMET_LBA_SIZE);
         nvmet_build_cqe(ctx, &cqe, pw->cid, 0u, 0);
         nvmet_tcp_send_resp(&jc->io, &cqe);
         pw->in_use = 0;
@@ -3134,6 +3153,7 @@ static void nvmet_prx_dispatch(nvmet_io_job_ctx_t *jc, nvmet_ctx_t *ctx)
             if (wns != NULL && wl == jc->prx_data_need && (slba + nlb) <= wns->lba_count) {
                 jc->prx_data_dst = (volatile uint8_t *)&wns->disk[slba * NVMET_LBA_SIZE];
                 jc->prx_incap_committed = 1;
+                dif_busy(wns->disk, slba, nlb);
             }
         }
         if (jc->prx_data_need == 0) {
@@ -3250,7 +3270,8 @@ static void nvmet_io_rx_upcall(void *arg, const volatile uint8_t *data, uint16_t
             uint32_t take  = (need > avail) ? avail : need;
             int ts_rx_on = (ts_log_mode() & 0x2) != 0;
             uint64_t cpt0 = ts_rx_on ? timer_now() : 0;
-            volatile_fast_copy(jc->prx_data_dst + jc->prx_data_off, data + i, take);
+            /* 行き先は RAM ディスク(データだけを数えた位置。PI の間を飛ばして写す)か data_buf */
+            dif_lcopy_in(jc->prx_data_dst + jc->prx_data_off, data + i, take);
             if (ts_rx_on) jc->prx_copy_ns += (uint32_t)get_ns_from(cpt0);
             /* CRC は受信ストリームから直接積む(コピー先を読み直さない)。 */
             if (jc->io.ddgst) {
@@ -3762,6 +3783,7 @@ static job_result_t nvmet_io_job_step_impl(job_t *self)
             if (wns != NULL && write_len == jc->dlen && (slba + nlb) <= wns->lba_count) {
                 jc->cmd_data_dst = (uint8_t *)&wns->disk[slba * NVMET_LBA_SIZE];
                 jc->incap_write_committed = 1;
+                dif_busy(wns->disk, slba, nlb);
             }
         }
         if (jc->io.hdgst) {
@@ -4027,6 +4049,11 @@ int nvmet_job_start(nvmet_ctx_t *ctx, uint16_t port, netif_t *bound_ctx, const c
     ctx->ns[1].active    = 0;
     ctx->ns[1].lba_count = NVMET_NS2_LBA_COUNT;
     ctx->ns[1].disk      = ctx->share_disk2 ? ctx->share_disk2 : ctx->ram_disk2;
+    /* 保護情報は今のデータから作る(共有するときは 1 つ目の実体が持つ)。 */
+    if (!ctx->share_disk)
+        dif_region_add(ctx->ram_disk, NVMET_NS1_LBA_COUNT);
+    if (!ctx->share_disk2)
+        dif_region_add(ctx->ram_disk2, NVMET_NS2_LBA_COUNT);
 
     ctx->aer_pending        = 0;
     ctx->aer_notify_ns      = 0;
@@ -4132,7 +4159,8 @@ int nvmet_ns_set_active(nvmet_ctx_t *ctx, uint32_t nsid, int active)
     }
 
     if (active) {
-        volatile_fast_zero(ns->disk, (size_t)ns->lba_count * NVMET_LBA_SIZE);
+        dif_lzero(ns->disk, ns->lba_count * NVMET_LBA_SIZE);
+        dif_set_zero(ns->disk, 0, ns->lba_count);
         nvmet_build_id_ns(ctx, nsid);
     }
     ns->active = active;

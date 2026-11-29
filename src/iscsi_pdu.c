@@ -1,5 +1,6 @@
 /* iSCSI の PDU を TCP へ送る(iscsi_pdu.h)。 */
 #include "iscsi_pdu.h"
+#include "dif.h"
 #include "iscsi.h"
 #include "crc32c.h"
 #include "ipsec.h"
@@ -44,7 +45,7 @@ int iscsi_pdu_send(tcp_conn_t *tcp, int hd, int dd, uint8_t *bhs, const uint8_t 
     memset(tail, 0, sizeof(tail));
     uint32_t tl = pad;
     if (dd && dlen) {
-        uint32_t crc = crc32c(0xFFFFFFFFu, data, dlen);
+        uint32_t crc = dif_lcrc32c(0xFFFFFFFFu, data, dlen);   /* RAM ディスクでもよい(dif.h)*/
         if (pad) crc = crc32c(crc, tail, pad);           /* パディングもダイジェストの対象 */
         crc = ~crc;
         if (corrupt & ISCSI_SEND_CORRUPT_DDGST) crc ^= 1u;

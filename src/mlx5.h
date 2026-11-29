@@ -140,6 +140,9 @@ typedef struct {
  * イニシエータの使い方: NVMe-oF RDMA 0〜5(接続ごとに admin / IO)、iSER 6 と 8〜14(1 ポートに複数の接続)、
  * rshort 15(最後の番号)。1 本あたり WQE 64KB + CQ 64KB なので、16 本 x 2 PF で約 4MB。 */
 #define MLX5_NUM_RCQP 16u
+/* 1 本の RC QP が同時に使える署名 mkey の数。1 回の署名つきの RDMA は UMR などで 8 WQEBB を足すので、
+   ホストの深さ(128)x 2 WQEBB + 16 x 8 が SQ(512 WQEBB)に収まるようにしてある。尽きたら CPU で付ける。 */
+#define MLX5_SIG_POOL 16u
 typedef struct {
     uintptr_t wqe_cpu;     // 旧 dev->qp_wqe_cpu / qp2_wqe_cpu
     uintptr_t dbr_cpu;     // 旧 dev->qp_dbr_cpu / qp2_dbr_cpu
@@ -190,6 +193,9 @@ typedef struct {
     uint32_t max_lso_bytes;
     uint8_t log_max_ra_req_qp; // 自分がinitiatorとして持てる同時RDMA_READ/ATOMIC数
     uint8_t log_max_ra_res_qp; // 自分がresponderとして受け付けられる同時RDMA_READ/ATOMIC数
+    /* 署名(T10-DIF)のオフロード(HCA cap の sho = bit 0x217、sigerr_cqe = bit 0x212、umr_fence = bit 0x20a-0x20b)。
+     * CX-4 Lx は sho = 0、CX-4(非 Lx)は 1。umr_fence は UMR の前に置く fence(mlx5_qp.c の mlx5_qp_post_rdma_sig())。 */
+    uint8_t sho, sigerr_cqe, umr_fence;
     uint32_t bringup_generation;
 
     uintptr_t gsi_cq_buf_cpu;
@@ -342,6 +348,16 @@ typedef struct {
     uint8_t  qp_index;
     uint8_t  path_mtu;
     uint32_t gen;         // 作ったときの dev->bringup_generation(R5: 作り直した後の古い QP には DESTROY を出さない)
+    /* 署名(T10-DIF)のオフロードに使う署名 mkey と PSV(mem / wire の 2 つ)。初めて使うときに作り
+     * (mlx5_sig_pool_create())、QP を壊すときに返す。sig_state: 0 = まだ / 1 = 作った / 2 = 作れなかった。 */
+    uint8_t  sig_state;
+    struct {
+        uint32_t mkey, psv_mem, psv_wire;
+        uint8_t  in_use;    /* 操作に貸している */
+        uint8_t  used;      /* 一度でも UMR した(次の UMR の前に LOCAL_INV が要る)*/
+        uint8_t  sigerr;    /* 受けた SIGERR の数(下位 1 ビットを次の UMR の sigerr に入れる)*/
+        uint8_t  err;       /* 貸してから SIGERR を受けた(照合の失敗)*/
+    } sig[MLX5_SIG_POOL];
 } mlx5_qp_t;
 
 /* **添字が範囲外なら 0 番へ倒す。** 昔は `qp_index == 0 ? A : B` の三項

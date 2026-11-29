@@ -3,6 +3,10 @@
 #include <emmintrin.h>   /* _mm_stream_si128(非一時ストア)*/
 #endif
 #include "mlx5.h"
+/* pending.sig1 の中身: 署名 mkey の添字 + 1(下位 5 ビット)| 読み替えだけ(PI は CPU)| 応答を先に送った */
+#define NR_SIG_IDX(v) ((int)((v) & 0x1Fu) - 1)
+#define NR_SIG_MAP  0x40u
+#define NR_SIG_SENT 0x80u
 #include "net.h"
 #include "nvme_types.h"
 #include "uart.h"
@@ -13,6 +17,7 @@
 #include "smp.h"
 #include "ib_mad.h"
 #include "platform.h"
+#include "dif.h"
 #include <string.h>
 
 extern job_result_t nvme_rdma_connect_job_step(job_t *self);
@@ -92,6 +97,12 @@ static void nvmetr_parse_io(nvmet_rdma_ctx_t *ctx, const volatile uint8_t *rb, n
 #define NVMETR_SC_NOT_SAVEABLE    0x821Au   /* SCT=1 SC=0x0D Feature Identifier Not Saveable + DNR */
 #define NVMETR_SC_CMD_SIZE_LIMIT  0x8306u   /* SCT=1 SC=0x83 Command Size Limit Exceeded + DNR */
 #define NVMETR_SC_COMPARE_FAILED  0x850Au   /* SCT=2 SC=0x85 Compare Failure + DNR */
+#define NVMETR_SC_GUARD_CHECK     0x8504u   /* SCT=2 SC=0x82 End-to-end Guard Check Error + DNR */
+#define NVMETR_SC_REFTAG_CHECK    0x8508u   /* SCT=2 SC=0x84 End-to-end Reference Tag Check Error + DNR */
+static inline uint16_t nvmetr_dif_status(int rc)
+{
+    return (uint16_t)(rc == DIF_ERR_REF ? NVMETR_SC_REFTAG_CHECK : NVMETR_SC_GUARD_CHECK);
+}
 
 /* Identify の応答の出どころ(pending.id_sel)。 */
 #define NVMETR_ID_CTRL 0u
@@ -157,6 +168,10 @@ volatile uint64_t g_nvmetr_cmds[NVMET_RDMA_IO_QUEUES + 1u][8];
 static void nvmetr_copy_in_capsule(volatile uint8_t *dst, const volatile uint8_t *src,
                                     uint32_t len)
 {
+    if (dif_region_of(dst)) {   /* RAM ディスク(1 ブロック 520 バイト): PI を飛ばして写す(dif.h)*/
+        dif_lcopy_in(dst, src, len);
+        return;
+    }
 #if defined(__x86_64__)
     if (len >= g_nvmetr_nt_copy_min &&
         ((uintptr_t)dst % 16u) == 0u && ((uintptr_t)src % 16u) == 0u) {
@@ -343,7 +358,9 @@ static int nvmetr_zero_lbas(nvmet_rdma_ctx_t *ctx, uint64_t slba, uint64_t nlb)
 {
     if (nlb == 0) return 0;
     if (slba > NVMET_RDMA_NS_LBA_COUNT || nlb > NVMET_RDMA_NS_LBA_COUNT - slba) return -1;
-    volatile_fast_zero(&ctx->ctrl->ram_disk[slba * NVMET_RDMA_LBA_SIZE], (size_t)nlb * NVMET_RDMA_LBA_SIZE);
+    dif_lzero(&ctx->ctrl->ram_disk[slba * NVMET_RDMA_LBA_SIZE], (uint64_t)nlb * NVMET_RDMA_LBA_SIZE);
+    if (g_dif_mode)
+        dif_set_zero(ctx->ctrl->ram_disk, slba, nlb);
     return 0;
 }
 
@@ -407,8 +424,7 @@ static void nvmetr_exec_staged(nvmet_rdma_ctx_t *ctx, nvmet_rdma_pl_pending_t *p
             const uint8_t *r = &data[i * NVME_COPY_RANGE_LEN];
             const uint64_t slba = rd64le(&r[NVME_COPY_OFF_SLBA]);
             const uint32_t nlb  = (uint32_t)rd16le(&r[NVME_COPY_OFF_NLB]) + 1u;
-            memmove(&disk[dst * NVMET_RDMA_LBA_SIZE], &disk[slba * NVMET_RDMA_LBA_SIZE],
-                    (size_t)nlb * NVMET_RDMA_LBA_SIZE);
+            dif_copy_blocks(disk, dst, slba, nlb);   /* 520 バイトのブロックを PI ごと(dif.h)*/
             dst += nlb;
         }
         ctx->st_wr_cmds++;
@@ -417,7 +433,7 @@ static void nvmetr_exec_staged(nvmet_rdma_ctx_t *ctx, nvmet_rdma_pl_pending_t *p
     }
     case NVME_IO_CMD_COMPARE: {
         const uint8_t *disk = (const uint8_t *)(uintptr_t)ctx->ctrl->ram_disk;
-        if (memcmp(&disk[p->io_slba * NVMET_RDMA_LBA_SIZE + p->cmp_off], data, len) != 0) {
+        if (dif_lmemcmp(&disk[p->io_slba * NVMET_RDMA_LBA_SIZE + p->cmp_off], data, len) != 0) {
             p->resp_status = NVMETR_SC_COMPARE_FAILED;
         }
         return;
@@ -1247,10 +1263,37 @@ static int nvmetr_pl_issue_rdma_read(nvmet_rdma_ctx_t *ctx, unsigned slot)
             raddr += p->cmp_off;
         }
     }
+    p->sig1 = 0;
+    if (!p->fab_data && !p->stage) {
+        /* RAM ディスク(1 ブロック 520 バイト)へは署名 mkey を通して置く。ramdif on なら HCA が PI も付ける
+         * (完了で CPU が付けなくてよい)。そうでなければ読み替えだけで、PI は完了で CPU が付ける。 */
+        const int si = mlx5_sig_get(ctx->cm.dev, &ctx->cm.rc_qp);
+        if (si == -1) {   /* 全部貸している: 空くまで待つ(nvmetr_sig_kick())*/
+            ctx->pl.sigw[ctx->pl.sigw_tail++ % NVMET_RDMA_MAX_PENDING] = slot;
+            dif_stat_here()->sig_wait++;
+            return 1;
+        }
+        if (si < 0) {
+            uart_printf("[!] nvmet-rdma: この HCA は署名 mkey を使えない(RAM ディスクへ RDMA できない)\n");
+            return -1;
+        }
+        const uint32_t nblk = (len + NVMET_RDMA_LBA_SIZE - 1u) / NVMET_RDMA_LBA_SIZE;
+        const int gen = (g_dif_mode == DIF_MODE_ON && !(len % NVMET_RDMA_LBA_SIZE));
+        dif_busy(ctx->ctrl->ram_disk, p->io_slba, nblk);
+        if (mlx5_qp_post_rdma_sig(ctx->cm.dev, &ctx->cm.rc_qp, si, gen ? MLX5_SIG_GEN : MLX5_SIG_MAP_READ,
+                                  dif_blk(ctx->ctrl->ram_disk, p->io_slba), nblk, (uint32_t)p->io_slba,
+                                  0u, len, raddr, p->ksgl_key) != 0) {
+            mlx5_sig_put(&ctx->cm.rc_qp, si);
+            return -1;
+        }
+        p->sig1 = (uint8_t)((si + 1) | (gen ? 0u : NR_SIG_MAP));
+        goto posted;
+    }
     if (mlx5_qp_post_rdma_read(ctx->cm.dev, &ctx->cm.rc_qp, (void *)(uintptr_t)dst,
                                 len, raddr, p->ksgl_key) != 0) {
         return -1;
     }
+posted:
     ctx->pl.sq_ops[ctx->pl.sq_tail % (NVMET_RDMA_MAX_PENDING * 2u)].is_resp_send = 0;
     ctx->pl.sq_ops[ctx->pl.sq_tail % (NVMET_RDMA_MAX_PENDING * 2u)].slot = slot;
     ctx->pl.sq_tail++;
@@ -1286,8 +1329,44 @@ static int nvmetr_pl_start_data_move(nvmet_rdma_ctx_t *ctx, unsigned slot)
         } else if (p->opcode == NVME_ADM_CMD_IDENTIFY) {
             src = nvmetr_id_buf(ctx->ctrl, p->id_sel);
             if (len > NVMET_RDMA_ID_BUF_LEN) len = NVMET_RDMA_ID_BUF_LEN;
-        } else { // READ
-            src = &ctx->ctrl->ram_disk[p->io_slba * NVMET_RDMA_LBA_SIZE];
+        } else { // READ: RAM ディスク(1 ブロック 520 バイト)から署名 mkey を通して送る(dif.h)
+            /* ramdif on: 送りながら HCA に照合させ、応答は RDMA_WRITE の完了で結果を見てから送る(先に送ると、
+             * 合わなくても成功を返してしまう)。cpu: 送る前に CPU で照合し、HCA は読み替えるだけ。off: 読み替えだけ。 */
+            const uint32_t nblk = (len + NVMET_RDMA_LBA_SIZE - 1u) / NVMET_RDMA_LBA_SIZE;
+            const int chk = (g_dif_mode == DIF_MODE_ON && !(len % NVMET_RDMA_LBA_SIZE));
+            if (!chk) {
+                const int dr = dif_load(ctx->ctrl->ram_disk, p->io_slba, nblk, NULL);
+                if (__builtin_expect(dr != DIF_OK, 0)) {
+                    p->resp_status = nvmetr_dif_status(dr);
+                    return (nvmetr_pl_send_response(ctx, slot) != 0) ? -2 : 0;
+                }
+            }
+            const int si = mlx5_sig_get(ctx->cm.dev, &ctx->cm.rc_qp);
+            if (si == -1) {   /* 全部貸している: 空くまで待つ(nvmetr_sig_kick())*/
+                ctx->pl.sigw[ctx->pl.sigw_tail++ % NVMET_RDMA_MAX_PENDING] = slot;
+                dif_stat_here()->sig_wait++;
+                return 1;
+            }
+            if (si < 0) {
+                uart_printf("[!] nvmet-rdma: この HCA は署名 mkey を使えない(RAM ディスクへ RDMA できない)\n");
+                return -1;
+            }
+            if (mlx5_qp_post_rdma_sig(ctx->cm.dev, &ctx->cm.rc_qp, si, chk ? MLX5_SIG_CHECK : MLX5_SIG_MAP_WRITE,
+                                      dif_blk(ctx->ctrl->ram_disk, p->io_slba), nblk, (uint32_t)p->io_slba,
+                                      0u, len, p->ksgl_addr, p->ksgl_key) != 0) {
+                mlx5_sig_put(&ctx->cm.rc_qp, si);
+                return -1;
+            }
+            p->sig1 = (uint8_t)((si + 1) | (chk ? 0u : NR_SIG_MAP));
+            ctx->pl.sq_ops[ctx->pl.sq_tail % (NVMET_RDMA_MAX_PENDING * 2u)].is_resp_send = 0;
+            ctx->pl.sq_ops[ctx->pl.sq_tail % (NVMET_RDMA_MAX_PENDING * 2u)].slot = slot;
+            ctx->pl.sq_tail++;
+            if (!chk || __builtin_expect(g_mlx5_sig_test & MLX5_SIGT_NOWAIT, 0)) {
+                /* 照合は済んでいる(CPU)か、試験(NOWAIT): 完了を待たずに応答を続けて送る(SQ は投稿順)。 */
+                p->sig1 |= NR_SIG_SENT;
+                if (nvmetr_pl_send_response(ctx, slot) != 0) return -2;
+            }
+            return 0;
         }
         if (mlx5_qp_post_rdma_write(ctx->cm.dev, &ctx->cm.rc_qp, (const void *)(uintptr_t)src,
                                      len, p->ksgl_addr, p->ksgl_key) != 0) {
@@ -1314,7 +1393,27 @@ static int nvmetr_pl_start_data_move(nvmet_rdma_ctx_t *ctx, unsigned slot)
         ctx->pl.rra_pending_tail++;
         return 1;
     }
-    return (nvmetr_pl_issue_rdma_read(ctx, slot) == 0) ? 0 : -1;
+    const int rc = nvmetr_pl_issue_rdma_read(ctx, slot);   /* 1 = 署名 mkey の空き待ちに積んだ */
+    return rc < 0 ? -1 : rc;
+}
+
+/*=================================================================
+ * 署名 mkey が空いたら、空きを待っていたスロットのデータ移動を出す(書き込みは RDMA_READ の同時数も見る)。
+ * 戻り値: 0 = よい / -1 = 畳む
+ * コール元: nvmet_rdma_job_step() の完了処理
+ * ===============================================================*/
+static int nvmetr_sig_kick(nvmet_rdma_ctx_t *ctx)
+{
+    while (ctx->pl.sigw_head != ctx->pl.sigw_tail && mlx5_sig_avail(&ctx->cm.rc_qp)) {
+        const unsigned slot = ctx->pl.sigw[ctx->pl.sigw_head++ % NVMET_RDMA_MAX_PENDING];
+        const int rc = nvmetr_pl_start_data_move(ctx, slot);
+        if (rc == -2) return -1;
+        if (rc < 0) {
+            ctx->pl.pending[slot].resp_status = NVMET_RDMA_SC_ERROR;
+            if (nvmetr_pl_send_response(ctx, slot) != 0) return -1;
+        }
+    }
+    return 0;
 }
 
 /*=================================================================
@@ -1465,8 +1564,8 @@ job_result_t nvmet_rdma_job_step(job_t *self)
             /* **HCA を作り直して立て直すときは消さない**(R5。消すとホストから見て書いたデータが
              * 黙って 0 に戻る。fio の照合で 57 ブロックが 0 で読めて分かった)。 */
             if (!s_nr->keep_disk) {
-                nvmetr_zero_v64(ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
-                dcache_clean_range((const void *)(uintptr_t)ctx->ctrl->ram_disk, NVMET_RDMA_RAMDISK_SLOT_SIZE);
+                nvmetr_zero_v64(ctx->ctrl->ram_disk, DIF_DISK_BYTES(NVMET_RDMA_NS_LBA_COUNT));
+                dif_set_zero(ctx->ctrl->ram_disk, 0, NVMET_RDMA_NS_LBA_COUNT);
             }
             s_nr->keep_disk = 0;
         }
@@ -1568,15 +1667,36 @@ job_result_t nvmet_rdma_job_step(job_t *self)
             if (ctx->opcode == NVME_ADM_CMD_IDENTIFY) {
                 src = nvmetr_id_buf(ctx->ctrl, ctx->id_sel);
                 if (len > NVMET_RDMA_ID_BUF_LEN) len = NVMET_RDMA_ID_BUF_LEN;
-            } else { // READ
-                src = &ctx->ctrl->ram_disk[ctx->io_slba * NVMET_RDMA_LBA_SIZE];
+                rc = mlx5_qp_post_rdma_write(ctx->cm.dev, &ctx->cm.rc_qp, (const void *)(uintptr_t)src,
+                                              len, ctx->ksgl_addr, ctx->ksgl_key);
+            } else { // READ: RAM ディスク(1 ブロック 520 バイト)は CPU で照合し、署名 mkey で読み替えて送る
+                const uint32_t nblk = (len + NVMET_RDMA_LBA_SIZE - 1u) / NVMET_RDMA_LBA_SIZE;
+                const int dr = dif_load(ctx->ctrl->ram_disk, ctx->io_slba, nblk, NULL);
+                if (__builtin_expect(dr != DIF_OK, 0)) {
+                    ctx->resp_status = nvmetr_dif_status(dr);
+                    self->state = NVMETR_ST_SEND_RESP;
+                    return JOB_WAITING;
+                }
+                const int si = mlx5_sig_get(ctx->cm.dev, &ctx->cm.rc_qp);
+                rc = -1;
+                if (si >= 0) {
+                    rc = mlx5_qp_post_rdma_sig(ctx->cm.dev, &ctx->cm.rc_qp, si, MLX5_SIG_MAP_WRITE,
+                                               dif_blk(ctx->ctrl->ram_disk, ctx->io_slba), nblk, (uint32_t)ctx->io_slba,
+                                               0u, len, ctx->ksgl_addr, ctx->ksgl_key);
+                    if (rc == 0) ctx->np_sig1 = (uint8_t)(si + 1); else mlx5_sig_put(&ctx->cm.rc_qp, si);
+                }
             }
-            rc = mlx5_qp_post_rdma_write(ctx->cm.dev, &ctx->cm.rc_qp, (const void *)(uintptr_t)src,
-                                          len, ctx->ksgl_addr, ctx->ksgl_key);
-        } else { // WRITE: ram_diskの該当位置へ直接RDMA_READで引き込む
-            volatile uint8_t *dst = &ctx->ctrl->ram_disk[ctx->io_slba * NVMET_RDMA_LBA_SIZE];
-            rc = mlx5_qp_post_rdma_read(ctx->cm.dev, &ctx->cm.rc_qp, (void *)(uintptr_t)dst,
-                                         ctx->ksgl_len, ctx->ksgl_addr, ctx->ksgl_key);
+        } else { // WRITE: RAM ディスクへ署名 mkey で読み替えて RDMA_READ で引き込む(PI は完了で CPU)
+            const uint32_t nblk = (ctx->ksgl_len + NVMET_RDMA_LBA_SIZE - 1u) / NVMET_RDMA_LBA_SIZE;
+            dif_busy(ctx->ctrl->ram_disk, ctx->io_slba, nblk);
+            const int si = mlx5_sig_get(ctx->cm.dev, &ctx->cm.rc_qp);
+            rc = -1;
+            if (si >= 0) {
+                rc = mlx5_qp_post_rdma_sig(ctx->cm.dev, &ctx->cm.rc_qp, si, MLX5_SIG_MAP_READ,
+                                           dif_blk(ctx->ctrl->ram_disk, ctx->io_slba), nblk, (uint32_t)ctx->io_slba,
+                                           0u, ctx->ksgl_len, ctx->ksgl_addr, ctx->ksgl_key);
+                if (rc == 0) ctx->np_sig1 = (uint8_t)(si + 1); else mlx5_sig_put(&ctx->cm.rc_qp, si);
+            }
         }
         if (rc != 0) {
             uart_printf("[!] nvmet-rdma: RDMA_WRITE/READ発行失敗\n");
@@ -1593,6 +1713,10 @@ job_result_t nvmet_rdma_job_step(job_t *self)
         int is_send = 0;
         uint8_t synd = 0;
         int rc = mlx5_qp_poll_cqe(ctx->cm.dev, &ctx->cm.rc_qp, &is_send, NULL, &synd);
+        if (rc != 0 && ctx->np_sig1) {   /* 署名 mkey を返す(完了でもエラーでも)*/
+            mlx5_sig_put(&ctx->cm.rc_qp, ctx->np_sig1 - 1);
+            ctx->np_sig1 = 0;
+        }
         if (rc == 1 && is_send) {
             if (ctx->fab_data && !ctx->data_move_is_write) {
                 /* admin の Connect / Authentication Send のデータが届いた。 */
@@ -1613,9 +1737,7 @@ job_result_t nvmet_rdma_job_step(job_t *self)
                                                        ctx->ksgl_len, NVMET_RDMA_SUBNQN);
                 }
             } else if (!ctx->data_move_is_write) {
-                dcache_invalidate_range(
-                    (const void *)(uintptr_t)&ctx->ctrl->ram_disk[ctx->io_slba * NVMET_RDMA_LBA_SIZE],
-                    ctx->ksgl_len);
+                dif_store(ctx->ctrl->ram_disk, ctx->io_slba, ctx->ksgl_len / NVMET_RDMA_LBA_SIZE);
             }
             self->state = NVMETR_ST_SEND_RESP;
             return JOB_WAITING;
@@ -1686,6 +1808,7 @@ job_result_t nvmet_rdma_job_step(job_t *self)
         }
         if (ctx->pl.rra_max == 0) ctx->pl.rra_max = 1; // 念のための安全弁(0除算/永久停止防止)
         ctx->pl.rra_pending_head = ctx->pl.rra_pending_tail = 0;
+        ctx->pl.sigw_head = ctx->pl.sigw_tail = 0;
         for (unsigned i = 0; i < NVMET_RDMA_MAX_PENDING; i++) {
             if (nvmetr_pl_post_recv_slot(ctx, i) != 0) {
                 uart_printf("[!] nvmet-rdma pipeline: post_recv失敗(setup)\n");
@@ -1816,9 +1939,11 @@ job_result_t nvmet_rdma_job_step(job_t *self)
                          * ポーリングループの中なので、4KB を 1 バイトずつ写すと
                          * 深さを上げたときに CQ を拾う手が止まる(実測で 4K
                          * qd=128 が 153k -> 16k IOPS まで落ちた)。 */
+                        dif_busy(ctx->ctrl->ram_disk, ip->io_slba, ip->ksgl_len / NVMET_RDMA_LBA_SIZE);
                         nvmetr_copy_in_capsule(&ctx->ctrl->ram_disk[ip->io_slba * NVMET_RDMA_LBA_SIZE],
                                                &ctx->pl.recv_bufs[slot][64u + ip->inline_off],
                                                ip->ksgl_len);
+                        dif_store(ctx->ctrl->ram_disk, ip->io_slba, ip->ksgl_len / NVMET_RDMA_LBA_SIZE);
                     }
                 }
                 if (ctx->queue_id == 0 && nvmetr_admin_post_parse(ctx, slot)) {
@@ -1859,7 +1984,30 @@ job_result_t nvmet_rdma_job_step(job_t *self)
                     /* RDMA_WRITE 完了 -> 応答は投稿済みなので何もしない。
                      * RDMA_READ 完了 -> ここで応答capsuleを送る。 */
                     if (ctx->pl.pending[op.slot].data_move_is_write) {
-                        continue;   /* RDMA_WRITE。応答は発行済み */
+                        nvmet_rdma_pl_pending_t *rp = &ctx->pl.pending[op.slot];
+                        if (rp->sig1 == 0) continue;   /* RDMA_WRITE(RAM ディスク以外)。応答は発行済み */
+                        const int si = NR_SIG_IDX(rp->sig1);
+                        const int sent = (rp->sig1 & NR_SIG_SENT) != 0;   /* 応答は送ってある */
+                        const int map = (rp->sig1 & NR_SIG_MAP) != 0;
+                        rp->sig1 = 0;
+                        dif_stat_t *ds = dif_stat_here();
+                        if (!map) ds->hw_chk_blocks += rp->ksgl_len / NVMET_RDMA_LBA_SIZE;
+                        if (mlx5_sig_take_err(&ctx->cm.rc_qp, si) && !map) {
+                            ds->hw_err++;
+                            rp->resp_status = NVMETR_SC_GUARD_CHECK;
+                        }
+                        mlx5_sig_put(&ctx->cm.rc_qp, si);
+                        if (nvmetr_sig_kick(ctx) != 0) {
+                            ctx->failed = 1;
+                            return JOB_DONE;
+                        }
+                        if (sent) continue;
+                        /* HCA に照合させた読み出し: 照合の結果を見てから応答を送る。 */
+                        if (nvmetr_pl_send_response(ctx, op.slot) != 0) {
+                            ctx->failed = 1;
+                            return JOB_DONE;
+                        }
+                        continue;
                     }
                     if (ctx->pl.pending[op.slot].fab_data) {
                         /* admin の Connect / Authentication Send のデータが届いた。
@@ -1907,16 +2055,28 @@ job_result_t nvmet_rdma_job_step(job_t *self)
                         }
                     }
                     {
-                        dcache_invalidate_range(
-                            (const void *)(uintptr_t)&ctx->ctrl->ram_disk[
-                                ctx->pl.pending[op.slot].io_slba * NVMET_RDMA_LBA_SIZE],
-                            ctx->pl.pending[op.slot].ksgl_len);
+                        {
+                            nvmet_rdma_pl_pending_t *wq = &ctx->pl.pending[op.slot];
+                            if (wq->sig1) {   /* RAM ディスクへ署名 mkey を通して置いた */
+                                const int map = (wq->sig1 & NR_SIG_MAP) != 0;
+                                mlx5_sig_put(&ctx->cm.rc_qp, NR_SIG_IDX(wq->sig1));
+                                wq->sig1 = 0;
+                                if (map)   /* 読み替えだけ: PI は CPU で */
+                                    dif_store(ctx->ctrl->ram_disk, wq->io_slba, wq->ksgl_len / NVMET_RDMA_LBA_SIZE);
+                                else       /* HCA が付けた */
+                                    dif_stat_here()->hw_gen_blocks += wq->ksgl_len / NVMET_RDMA_LBA_SIZE;
+                                if (nvmetr_sig_kick(ctx) != 0) {   /* 空いた署名 mkey を待っていたものへ */
+                                    ctx->failed = 1;
+                                    return JOB_DONE;
+                                }
+                            }
+                        }
                         ctx->pl.rra_inflight--;
                         if (ctx->pl.rra_pending_head != ctx->pl.rra_pending_tail) {
                             unsigned next_slot =
                                 ctx->pl.rra_pending[ctx->pl.rra_pending_head % NVMET_RDMA_MAX_PENDING];
                             ctx->pl.rra_pending_head++;
-                            if (nvmetr_pl_issue_rdma_read(ctx, next_slot) != 0) {
+                            if (nvmetr_pl_issue_rdma_read(ctx, next_slot) < 0) {
                                 uart_printf("[!] nvmet-rdma pipeline: 保留RDMA_READ発行失敗\n");
                                 ctx->pl.pending[next_slot].resp_status = NVMET_RDMA_SC_ERROR;
                                 if (nvmetr_pl_send_response(ctx, next_slot) != 0) {
@@ -1974,7 +2134,8 @@ static volatile uint8_t *nvmetr_ramdisk_slot0(void)
 {
     static volatile uint8_t *s_rd0 = 0;
     if (s_rd0 == 0) {
-        s_rd0 = (volatile uint8_t *)dma_alloc(NVMET_RDMA_RAMDISK_SLOT_SIZE,
+        /* 1 ブロック 520 バイト(データ 512 + 保護情報 8、dif.h) */
+        s_rd0 = (volatile uint8_t *)dma_alloc(DIF_DISK_BYTES(NVMET_RDMA_NS_LBA_COUNT),
                                               0x200000ULL, DMA_COHERENT).cpu;
     }
     return s_rd0;
@@ -2160,6 +2321,11 @@ void nvmet_rdma_run_standalone(mlx5_dev_t *dev, const char *self_label, const ui
                                unsigned inst, unsigned acore)
 {
     if (inst >= NVMETR_INSTANCES) return;
+    if (!dev->sho) {
+        /* RAM ディスクは 1 ブロック 520 バイト(dif.h)で、RDMA は署名 mkey で 512 バイトに読み替える。 */
+        uart_printf("[!] nvmet-rdma: %s の HCA は署名のオフロード(sho)を持たないので、RAM ディスクへ RDMA できない\n", self_label);
+        return;
+    }
     s_nr = &s_nr_inst[inst];
     if (s_standalone_resident && !s_standalone_ctx.failed &&
         s_standalone_resident_generation == dev->bringup_generation) {
@@ -2205,6 +2371,7 @@ void nvmet_rdma_run_standalone(mlx5_dev_t *dev, const char *self_label, const ui
      * サブシステムで cntlid が重なると 2 本目を拒む)。記憶域(RAM ディスク)は共有する。 */
     s_standalone_ctrl.cntlid_cfg      = (uint16_t)(inst + 1u);
     s_standalone_ctrl.ram_disk        = nvmetr_ramdisk_slot0();
+    dif_region_add(s_standalone_ctrl.ram_disk, NVMET_RDMA_NS_LBA_COUNT);
     s_standalone_ctrl.start_tick      = timer_now();
     /* 予約は 2 つの組で共有する(RAM ディスクが同じ)。TCP の nvmet.c とは別のドメイン。 */
     nvmet_pr_attach(&s_standalone_ctrl.pr, NVMET_PR_DOM_RDMA);

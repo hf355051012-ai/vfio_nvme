@@ -8,10 +8,35 @@
  * 黙って成功を返さない**(NVMe の Set Features で踏んだ「知らない値にも成功」を繰り返さない)。 */
 #include "scsi.h"
 #include "iscsi.h"   /* SCSI_STATUS_* */
+#include "dif.h"
 #include <string.h>
 
 static scsi_lun_t s_lun[SCSI_MAX_LUNS];
+static __thread int s_defer_read_dif;   /* scsi_dif_defer_read() */
 
+void scsi_dif_defer_read(int on) { s_defer_read_dif = on; }
+
+/* data(データだけを数えた位置)がどの LUN の中かを引く。見つかれば *L と LBA を返す。 */
+static const scsi_lun_t *lun_of(const uint8_t *data, uint64_t *lba)
+{
+    for (unsigned i = 0; i < SCSI_MAX_LUNS; i++) {
+        const scsi_lun_t *L = &s_lun[i];
+        if (!L->disk || data < L->disk || data >= L->disk + L->nblocks * SCSI_BLOCK_SIZE) continue;
+        *lba = (uint64_t)(data - L->disk) / SCSI_BLOCK_SIZE;
+        return L;
+    }
+    return NULL;
+}
+
+int scsi_dif_locate(const uint8_t *data, uint8_t **disk, uint64_t *lba)
+{
+    const scsi_lun_t *L = lun_of(data, lba);
+    if (!L) return -1;
+    *disk = L->disk;
+    return 0;
+}
+
+/* LUN の記憶域は 1 ブロック 520 バイト(データ 512 + PI 8、dif.h)。登録して今のデータから PI を作る。 */
 void scsi_set_lun(unsigned lun, uint8_t *disk, uint64_t nblocks, const char *serial)
 {
     if (lun >= SCSI_MAX_LUNS) return;
@@ -19,6 +44,29 @@ void scsi_set_lun(unsigned lun, uint8_t *disk, uint64_t nblocks, const char *ser
     s_lun[lun].nblocks = nblocks;
     memset(s_lun[lun].serial, 0, sizeof(s_lun[lun].serial));
     if (serial) strncpy(s_lun[lun].serial, serial, sizeof(s_lun[lun].serial) - 1u);
+    if (disk) dif_region_add(disk, nblocks);
+}
+
+/*=================================================================
+ * 書き込みが終わった範囲に保護情報を付ける。data がどの LUN の中かを引いて、その LBA に直す。
+ * 引数: data / len - 書き込んだ範囲(SCSI の READ / WRITE が返した r->data からの範囲)
+ * 戻り値: なし
+ * コール元: iscsit.c / iscsit_iser.c の書き込みの完了
+ * ===============================================================*/
+void scsi_dif_written(const uint8_t *data, uint32_t len)
+{
+    if (!g_dif_mode) return;
+    uint64_t lba;
+    const scsi_lun_t *L = lun_of(data, &lba);
+    if (L) dif_store(L->disk, lba, len / SCSI_BLOCK_SIZE);
+}
+
+void scsi_dif_busy(const uint8_t *data, uint32_t len)
+{
+    if (!g_dif_mode) return;
+    uint64_t lba;
+    const scsi_lun_t *L = lun_of(data, &lba);
+    if (L) dif_busy(L->disk, lba, len / SCSI_BLOCK_SIZE);
 }
 
 const scsi_lun_t *scsi_get_lun(unsigned lun)
@@ -318,6 +366,15 @@ static void do_rw(unsigned lun, uint64_t lba, uint32_t nblk, int write, scsi_res
         check(r, SCSI_SK_ILLEGAL_REQUEST, SCSI_ASC_LBA_OUT_OF_RANGE, 0);
         return;
     }
+    /* 読み出しは送る前に保護情報を照合する。合わなければ CHECK CONDITION / ABORTED COMMAND /
+     * 10/01(LOGICAL BLOCK GUARD CHECK FAILED)か 10/03(REFERENCE TAG CHECK FAILED)(SBC-3 4.22.2)。 */
+    if (!write && nblk && !s_defer_read_dif) {
+        const int dr = dif_load(L->disk, lba, nblk, NULL);
+        if (__builtin_expect(dr != DIF_OK, 0)) {
+            check(r, SCSI_SK_ABORTED_COMMAND, 0x10u, dr == DIF_ERR_REF ? 0x03u : 0x01u);
+            return;
+        }
+    }
     r->status = SCSI_STATUS_GOOD;
     r->dir = nblk ? (write ? SCSI_DIR_WRITE : SCSI_DIR_READ) : SCSI_DIR_NONE;
     r->data = L->disk + lba * SCSI_BLOCK_SIZE;
@@ -326,11 +383,11 @@ static void do_rw(unsigned lun, uint64_t lba, uint32_t nblk, int write, scsi_res
 
 int scsi_verify_cmp(const scsi_result_t *r, uint32_t off, const uint8_t *buf, uint32_t len)
 {
-    if (r->verify_mode == 1) return memcmp(r->data + off, buf, len) != 0;
+    if (r->verify_mode == 1) return dif_lmemcmp(r->data + off, buf, len) != 0;   /* RAM ディスク(dif.h)*/
     /* BYTCHK=3: 1 ブロックを範囲の全ブロックと比べる(受け取りは 1 ブロック = 1 回で済む)。 */
     if (off != 0 || len != SCSI_BLOCK_SIZE) return 1;
     for (uint32_t i = 0; i < r->verify_blocks; i++)
-        if (memcmp(r->data + (uint64_t)i * SCSI_BLOCK_SIZE, buf, SCSI_BLOCK_SIZE) != 0) return 1;
+        if (dif_lmemcmp(r->data + (uint64_t)i * SCSI_BLOCK_SIZE, buf, SCSI_BLOCK_SIZE) != 0) return 1;
     return 0;
 }
 

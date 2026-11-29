@@ -6,6 +6,7 @@
 #include "cache.h"
 #include "job.h"
 #include "nvmet_rdma.h"
+#include "dif.h"
 #include "smp.h"
 #include "platform.h"
 
@@ -22,8 +23,10 @@ static volatile uint8_t *nvmer_ramdisk_slot1(void)
 {
     static volatile uint8_t *s_rd1 = 0;
     if (s_rd1 == 0) {
-        s_rd1 = (volatile uint8_t *)dma_alloc(NVMET_RDMA_RAMDISK_SLOT_SIZE,
+        /* 1 ブロック 520 バイト(データ 512 + 保護情報 8、dif.h) */
+        s_rd1 = (volatile uint8_t *)dma_alloc(DIF_DISK_BYTES(NVMET_RDMA_NS_LBA_COUNT),
                                               0x200000ULL, DMA_COHERENT).cpu;
+        if (s_rd1) dif_region_add(s_rd1, NVMET_RDMA_NS_LBA_COUNT);
     }
     return s_rd1;
 }

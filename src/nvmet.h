@@ -6,6 +6,7 @@
 #include "netif.h"
 #include "nvmet_auth.h"
 #include "nvmet_pr.h"
+#include "dif.h"
 
 /* 統計をコアごとに持つときの本数(SMP_MAX_CORES と同じ。smp.h を引くと
  * ヘッダの依存が増えるので、ここで独立に定義して nvmet.c で検算する)。 */
@@ -163,7 +164,7 @@ typedef struct {
     uint64_t slba;
     uint32_t write_len;
     uint32_t received;   /* このコマンドについてこれまでに受信したH2CDataバイト数 */
-    uint8_t *disk;       /* 対象名前空間の実体。**nsid ごとに違う** */
+    uint8_t *disk;       /* 対象名前空間の実体(1 ブロック 520 バイト、dif.h)。**nsid ごとに違う** */
 } nvmet_pending_write_t;
 
 /* 名前空間 1 つ。`active` が 0 なら「nsid の範囲内だが未使用」で、
@@ -171,7 +172,7 @@ typedef struct {
 typedef struct {
     int      active;
     uint64_t lba_count;
-    uint8_t *disk;
+    uint8_t *disk;       /* 1 ブロック 520 バイト(データ 512 + 保護情報 8、dif.h)。ポインタはデータだけを数えた位置で扱う */
     uint8_t  id_ns[4096] __attribute__((aligned(64)));
 } nvmet_ns_t;
 
@@ -264,8 +265,9 @@ typedef struct {
     /* 名前空間。nsid はこの配列の添字 + 1。 */
     nvmet_ns_t ns[NVMET_NSID_MAX];
 
-    uint8_t  ram_disk[NVMET_NS1_LBA_COUNT * NVMET_LBA_SIZE] __attribute__((aligned(64)));
-    uint8_t  ram_disk2[NVMET_NS2_LBA_COUNT * NVMET_LBA_SIZE] __attribute__((aligned(64)));
+    /* RAM ディスク。1 ブロック 520 バイト(データ 512 + 保護情報 8、T10-DIF。dif.h)*/
+    uint8_t  ram_disk[DIF_DISK_BYTES(NVMET_NS1_LBA_COUNT)] __attribute__((aligned(4096)));
+    uint8_t  ram_disk2[DIF_DISK_BYTES(NVMET_NS2_LBA_COUNT)] __attribute__((aligned(4096)));
     uint8_t  id_ctrl[4096] __attribute__((aligned(64)));
     /* Discovery コントローラ用の Identify Controller。通常のものとは
      * CNTRLTYPE / SUBNQN / NN などが違うので別に持つ。 */

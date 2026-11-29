@@ -47,6 +47,7 @@
 #include "ipsec.h"     /* ipsec コマンド */
 #include "ike.h"
 #include "rfctest.h"   /* rfctest コマンド */
+#include "dif.h"       /* ramdif コマンド(RAM ディスクの保護情報) */
 
 /*=================================================================
  * CRC32C を 2 段階で確認する。
@@ -89,6 +90,58 @@ static int crc32c_selftest(void)
                 align_ok ? "OK" : "NG");
 
     return (ok && align_ok) ? 0 : -1;
+}
+
+/*=================================================================
+ * T10-DIF の CRC16 の自己検査。既知の値("123456789" = 0xD0DB)と、速い経路(4 本の畳み込み /
+ * 1 本の畳み込み)が 1 ビットずつの基準計算と、長さ 16〜8192 バイト・開始位置 0〜15 で一致すること。
+ * PI の付与と照合(dif_gen / dif_check)が、データ・ref を 1 ビット壊すと必ず落ちることも見る。
+ *
+ * 戻り値:
+ *   0=全て一致、-1=不一致
+ * コール元:
+ *   main()
+ * ===============================================================*/
+static int crc16t10_selftest(void)
+{
+    crc16_t10dif_init();
+    uint16_t v = crc16_t10dif("123456789", 9);
+    int ok = (v == 0xD0DBu);
+    static uint8_t buf[8192 + 16];
+    uint32_t x = 0x12345678u;
+    for (unsigned i = 0; i < sizeof(buf); i++) { x = x * 1103515245u + 12345u; buf[i] = (uint8_t)(x >> 16); }
+    int fast_ok = 1;
+    for (unsigned len = 16; len <= 8192u && fast_ok; len += (len < 1024u ? 16u : 528u)) {
+        for (unsigned off = 0; off < 16u; off++) {
+            if (crc16_t10dif(&buf[off], len) != crc16_t10dif_ref(&buf[off], len)) {
+                uart_printf("[selftest] crc16 t10 len=%u off=%u -> NG\n", len, off);
+                fast_ok = 0;
+                break;
+            }
+        }
+    }
+    int pi_ok = 1;
+    {
+        /* 1 ブロック 520 バイト(データ 512 + PI 8)の形で付けて照合する */
+        static uint8_t blk[16 * DIF_STRIDE];
+        for (unsigned i = 0; i < 16u; i++) memcpy(&blk[i * DIF_STRIDE], &buf[i * 512u], 512u);
+        dif_gen(blk, 16, 1000u);
+        uint32_t bad = 99;
+        if (dif_check(blk, 16, 1000u, &bad) != DIF_OK) pi_ok = 0;
+        blk[5 * DIF_STRIDE + 100] ^= 0x01u;
+        if (dif_check(blk, 16, 1000u, &bad) != DIF_ERR_GUARD || bad != 5) pi_ok = 0;
+        blk[5 * DIF_STRIDE + 100] ^= 0x01u;
+        if (dif_check(blk, 16, 1001u, &bad) != DIF_ERR_REF || bad != 0) pi_ok = 0;
+        /* 0 の 512 バイトの guard は 0(dif_set_zero() の前提) */
+        static uint8_t z[512];
+        if (crc16_t10dif(z, 512) != 0) pi_ok = 0;
+        /* 論理位置(データだけを数えた位置)の写し・比較・CRC が PI を飛ばすこと(dif_selftest_lmap())*/
+        if (dif_selftest_lmap() != 0) pi_ok = 0;
+    }
+    uart_printf("[selftest] crc16 t10-dif(\"123456789\") = 0x%04X (期待 0xD0DB)、速い経路 %s、PI の照合 %s"
+                "(RAM ディスクの 1 ブロック %u バイト)\n",
+                v, fast_ok ? "一致" : "不一致", pi_ok ? "OK" : "NG", (unsigned)DIF_STRIDE);
+    return (ok && fast_ok && pi_ok) ? 0 : -1;
 }
 
 /*=================================================================
@@ -7778,6 +7831,48 @@ static void shell_dispatch(char *line, int s0, int s1)
         if (strncmp(p, "on", 2) == 0) g_nvmet_tls_split = 1u;
         else if (strncmp(p, "off", 3) == 0) g_nvmet_tls_split = 0u;
         uart_printf("tlssplit: %s\n", g_nvmet_tls_split ? "on" : "off");
+    } else if (strncmp(line, "ramdif", 6) == 0) {
+        /* ramdif [on|cpu|off|fail|clear] -- ターゲットの RAM ディスクの保護情報(T10-DIF、dif.h)。
+         * on(既定)= 付けて照合する(RDMA は HCA に署名のオフロードがあればそれで)/ cpu = すべて CPU で /
+         * off = 付けない。off から戻すときは全部の PI を今のデータから作り直す。fail = 次の照合を 1 回
+         * わざと失敗させる(陰性対照)。corrupt <lba> = そのブロックのデータだけを 1 ビット壊す(陰性対照。
+         * 書き直せば戻る)。bench = 付与と照合の速さ。clear = 統計を消す。 */
+        const char *p = line + 6;
+        while (*p == ' ') p++;
+        uint32_t old = g_dif_mode;
+        if (strncmp(p, "on", 2) == 0) g_dif_mode = DIF_MODE_ON;
+        else if (strncmp(p, "cpu", 3) == 0) g_dif_mode = DIF_MODE_CPU;
+        else if (strncmp(p, "off", 3) == 0) g_dif_mode = DIF_MODE_OFF;
+        else if (strncmp(p, "fail", 4) == 0) g_dif_fail_next = 1u;
+        else if (strncmp(p, "clear", 5) == 0) dif_stat_clear();
+        else if (strncmp(p, "bench", 5) == 0) dif_bench();
+        else if (strncmp(p, "verify", 6) == 0) dif_verify_all();
+        else if (strncmp(p, "test", 4) == 0) {
+            /* ramdif test [none|umrnf,nowait] -- 署名のオフロードの費用を切り分ける試験
+             * (mlx5_qp.h の MLX5_SIGT_*。正しさを捨てるので測定専用。none で戻す)。 */
+            const char *q = p + 4;
+            while (*q == ' ') q++;
+            if (*q) {
+                uint32_t v = 0;
+                if (strstr(q, "umrnf"))   v |= MLX5_SIGT_UMRNF;
+                if (strstr(q, "nowait"))  v |= MLX5_SIGT_NOWAIT;
+                g_mlx5_sig_test = v;
+            }
+            const uint32_t v = g_mlx5_sig_test;
+            uart_printf("ramdif test:%s%s%s\n", v ? "" : " none", (v & MLX5_SIGT_UMRNF) ? " umrnf" : "",
+                        (v & MLX5_SIGT_NOWAIT) ? " nowait" : "");
+        }
+        else if (strncmp(p, "corrupt", 7) == 0) {
+            unsigned long long lba = strtoull(p + 7, NULL, 0);
+            uart_printf("ramdif: LBA %llu のデータを壊す -> %s\n", lba, dif_corrupt(lba) == 0 ? "壊した" : "範囲外");
+        }
+        if (old == DIF_MODE_OFF && g_dif_mode != DIF_MODE_OFF) {
+            uint64_t n = dif_resync_all();
+            uart_printf("ramdif: PI を作り直した(%llu ブロック)\n", (unsigned long long)n);
+        }
+        uart_printf("ramdif: %s%s\n", g_dif_mode == DIF_MODE_OFF ? "off" : g_dif_mode == DIF_MODE_CPU ? "cpu" : "on",
+                    g_dif_fail_next ? "(次の照合を失敗させる)" : "");
+        dif_stat_show();
     } else if (strncmp(line, "nvmetexcl", 9) == 0) {
         /* nvmetexcl [on|off] -- 動いている IO キューのジョブを、同じコントローラの admin / ほかの IO キューと
          * 排他するか(既定 off = 動き出したら排他を外す)。**on が直す前の挙動**(陰性対照。`netmt 2` で接続が
@@ -9654,6 +9749,7 @@ int main(int argc, char **argv)
 
     int rc = 0;
     rc |= crc32c_selftest();
+    rc |= crc16t10_selftest();
     {
         /* 認証 / TLS 用の暗号部品(crypto.c)。期待値は OpenSSL で作り直した
          * FIPS 180-4 / RFC 4231 / RFC 5869 / RFC 8448 の値と、CNSA 2.0 用の

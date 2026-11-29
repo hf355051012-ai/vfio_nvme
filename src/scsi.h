@@ -54,6 +54,14 @@ int scsi_verify_cmp(const scsi_result_t *r, uint32_t off, const uint8_t *buf, ui
 /* LUN の表を登録する(disk = NULL で外す)。 */
 void scsi_set_lun(unsigned lun, uint8_t *disk, uint64_t nblocks, const char *serial);
 const scsi_lun_t *scsi_get_lun(unsigned lun);
+/* 書き込みが終わった範囲(data からの len バイト)に PI を付ける。どの LUN かは data から引く。 */
+void scsi_dif_written(const uint8_t *data, uint32_t len);
+/* 書き込みを始める前に、その範囲の PI を「照合しない」にする(dif_busy())。 */
+void scsi_dif_busy(const uint8_t *data, uint32_t len);
+/* data がある LUN の PI の配列と LBA を返す(PI を持たない / 切ってあれば -1)。HCA に付けさせる・照合させるとき。 */
+int  scsi_dif_locate(const uint8_t *data, uint8_t **disk, uint64_t *lba);
+/* 1 にすると、この後の scsi_exec() の READ は保護情報を照合しない(呼び出し側が HCA に照合させる)。 */
+void scsi_dif_defer_read(int on);
 
 /* CDB の LUN の欄(SAM の 8 バイト)から LUN 番号を取り出す(周辺 / フラット。それ以外は 0xFFFF)。 */
 unsigned scsi_decode_lun(const uint8_t lun8[8]);

@@ -346,6 +346,18 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
      * またぐ 4bit ずれた抽出になっており、常に 0(=同時 RDMA_READ 1 本)と読めて
      * いた。その結果 write が RDMA_READ 1 本に直列化され、8k で SPDK の半分の
      * スループットしか出ていなかった(実機の真値は req/res とも 4 = 16 本)。 */
+    /* sho = bit 0x217(byte 66 の 0x01)、sigerr_cqe = bit 0x212(byte 66 の 0x20)、umr_fence = bit 0x20a-0x20b
+     * (byte 65 の 0x30)。mlx5_ifc_cmd_hca_cap_bits より。 */
+    dev->sho        = (uint8_t)(hca_cap[66] & 0x01u);
+    dev->sigerr_cqe = (uint8_t)((hca_cap[66] >> 5) & 0x01u);
+    {
+        /* 0 = strong / 1 = small / 2 = 要らない(Linux の MLX5_CAP_UMR_FENCE_*、mlx5_get_umr_fence())。
+         * fence のモードは bit 7:5(1 = initiator small = 0x20、3 = strong ordering = 0x60)。 */
+        const uint8_t uf = (uint8_t)((hca_cap[65] >> 4) & 0x03u);
+        dev->umr_fence = (uf == 2) ? 0x00u : (uf == 1) ? 0x20u : 0x60u;
+    }
+    uart_printf("mlx5: 署名のオフロード sho=%u sigerr_cqe=%u umr_fence=%u\n", dev->sho, dev->sigerr_cqe,
+                (unsigned)((hca_cap[65] >> 4) & 0x03u));
     dev->log_max_ra_req_qp = hca_cap[41] & 0x3Fu;
     dev->log_max_ra_res_qp = hca_cap[43] & 0x3Fu;
     uart_printf("mlx5: log_max_ra_req_qp=%u (max=%u) log_max_ra_res_qp=%u (max=%u)\n",
@@ -1911,6 +1923,8 @@ uint32_t mlx5_eq_link_state(unsigned pf, int *up)
 
 #define MLX5_CMD_OP_ALLOC_PD    0x800u
 #define MLX5_CMD_OP_CREATE_MKEY 0x200u
+#define MLX5_CMD_OP_CREATE_PSV  0x600u   /* include/linux/mlx5/mlx5_ifc.h */
+#define MLX5_CMD_OP_DESTROY_PSV 0x601u
 
 /*=================================================================
  * ALLOC_PD で Protection Domain を確保する。
@@ -3460,6 +3474,7 @@ int mlx5_qp_create_rc_ex(mlx5_dev_t *dev, mlx5_qp_t *qp, uint8_t qp_index, uint8
     qpc[8] = (uint8_t)((IB_MTU_1024 << 5) | (20u & 0x1Fu)); // mtu(pos0-2)|log_msg_max(pos3-7)=20
     qpc[9] = (uint8_t)((8u & 0xFu) << 3); // log_rq_size=8(256エントリ)、log_rq_stride=0(pos5-7)
     qpc[10] = (uint8_t)((9u & 0xFu) << 3); // log_sq_size=9(512 WQEBB)、no_sq=0
+    qpc[26] |= 0x08u; // fre=1(bit 0xd4、fast registration enabled。UMR を投げるのに要る。Linux も全カーネル QP に立てる)
     qpc[13] = (uint8_t)(qp->uarn >> 16);
     qpc[14] = (uint8_t)(qp->uarn >> 8);
     qpc[15] = (uint8_t)qp->uarn; // uar_page(byte13-15)
@@ -3860,6 +3875,68 @@ static int mlx5_destroy_obj24(mlx5_dev_t *dev, uint16_t opcode, uint32_t id, con
  * コール元:
  *   nvmer_destroy_qp_if_valid(), nvmetr_destroy_qp_if_valid(), shell_qploop()
  * ===============================================================*/
+/*=================================================================
+ * QP の署名 mkey(KLM、bsf_en、free の状態で作る)と PSV(mem / wire)を MLX5_SIG_POOL 組作る。
+ * Linux の mlx5_alloc_integrity_descs() と同じ形(PSV は CREATE_PSV で 2 つずつ)。
+ * 引数: dev / qp - 対象(qp->pdn の PD に作る)
+ * 戻り値: 0 = 作った / -1 = 失敗(作ったものは返す)
+ * コール元: mlx5_sig_get()(初めて使うとき)
+ * ===============================================================*/
+int mlx5_sig_pool_create(mlx5_dev_t *dev, mlx5_qp_t *qp) {
+    for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
+        uint8_t in[16] = {0}, out[32] = {0};
+        in[0] = (uint8_t)(MLX5_CMD_OP_CREATE_PSV >> 8);
+        in[1] = (uint8_t)(MLX5_CMD_OP_CREATE_PSV & 0xffu);
+        in[8] = (uint8_t)(2u << 4);   /* num_psv = 2 */
+        in[9] = (uint8_t)(qp->pdn >> 16); in[10] = (uint8_t)(qp->pdn >> 8); in[11] = (uint8_t)qp->pdn;
+        if (mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0 || out[0] != 0) {
+            uart_printf("mlx5: CREATE_PSV 失敗 status=0x%02x syndrome=0x%02x%02x%02x%02x\n", out[0], out[4], out[5], out[6], out[7]);
+            mlx5_sig_pool_destroy(dev, qp);
+            return -1;
+        }
+        qp->sig[i].psv_mem  = ((uint32_t)out[17] << 16) | ((uint32_t)out[18] << 8) | out[19];
+        qp->sig[i].psv_wire = ((uint32_t)out[21] << 16) | ((uint32_t)out[22] << 8) | out[23];
+
+        uint8_t mi[272] = {0}, mo[16] = {0};
+        mi[0] = (uint8_t)(MLX5_CMD_OP_CREATE_MKEY >> 8);
+        mi[1] = (uint8_t)(MLX5_CMD_OP_CREATE_MKEY & 0xffu);
+        uint8_t *mkc = &mi[16];
+        mkc[0]  = 0x40u;          /* free = 1 */
+        mkc[2]  = 0x80u | 0x08u | 0x04u | 0x02u;   /* umr_en / lw / lr / access_mode_1_0 = 2(KLM) */
+        mkc[4] = 0xFFu; mkc[5] = 0xFFu; mkc[6] = 0xFFu;   /* qpn = 0xFFFFFF */
+        mkc[12] = 0x40u;          /* bsf_en = 1 */
+        mkc[13] = (uint8_t)(qp->pdn >> 16); mkc[14] = (uint8_t)(qp->pdn >> 8); mkc[15] = (uint8_t)qp->pdn;
+        mkc[35] = 4u;             /* bsf_octword_size = 4 */
+        mkc[55] = 4u;             /* translations_octword_size = 4(strided block の 3 octword を 64 バイトへ揃える) */
+        if (mlx5_cmd_exec(dev, mi, sizeof(mi), mo, sizeof(mo)) != 0 || mo[0] != 0) {
+            uart_printf("mlx5: CREATE_MKEY(署名) 失敗 status=0x%02x syndrome=0x%02x%02x%02x%02x\n", mo[0], mo[4], mo[5], mo[6], mo[7]);
+            mlx5_sig_pool_destroy(dev, qp);
+            return -1;
+        }
+        qp->sig[i].mkey = (((uint32_t)mo[9] << 16) | ((uint32_t)mo[10] << 8) | mo[11]) << 8;
+        qp->sig[i].in_use = qp->sig[i].used = qp->sig[i].err = 0;
+        qp->sig[i].sigerr = 1;    /* Linux と同じく「次の UMR で SIGERR を有効にする」(++sigerr_count) */
+    }
+    return 0;
+}
+
+/*=================================================================
+ * 署名 mkey と PSV を返す(mlx5_qp_destroy() の中、PD を返す前)。
+ * 引数: dev / qp - 対象
+ * 戻り値: なし
+ * コール元: mlx5_qp_destroy()、mlx5_sig_pool_create() の失敗
+ * ===============================================================*/
+void mlx5_sig_pool_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
+    for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
+        if (qp->sig[i].mkey) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_MKEY, qp->sig[i].mkey >> 8, "DESTROY_MKEY(署名)");
+        if (qp->sig[i].psv_mem) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_PSV, qp->sig[i].psv_mem, "DESTROY_PSV");
+        if (qp->sig[i].psv_wire) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_PSV, qp->sig[i].psv_wire, "DESTROY_PSV");
+        qp->sig[i].mkey = qp->sig[i].psv_mem = qp->sig[i].psv_wire = 0;
+        qp->sig[i].in_use = 0;
+    }
+    qp->sig_state = 0;
+}
+
 int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
     int failed = 0;
 
@@ -3877,6 +3954,7 @@ int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
             failed = 1;
         }
     }
+    mlx5_sig_pool_destroy(dev, qp);   /* 署名 mkey は QP の PD に属するので PD より先に */
     if (qp->mkey != 0) {
         /* CREATE_MKEY は mkey_index を返し、mlx5_create_mkey_pa*() が
          * `index << 8` を mkey として保持している。DESTROY_MKEY が取るのは

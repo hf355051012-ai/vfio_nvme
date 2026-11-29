@@ -102,7 +102,7 @@ typedef struct {
     uint16_t     aer_cid;
     uint64_t     start_tick;   /* SMART の power_on_hours の起点 */
 
-    volatile uint8_t *ram_disk;
+    volatile uint8_t *ram_disk;   /* 1 ブロック 520 バイト(データ 512 + 保護情報 8、dif.h)。ポインタはデータだけを数えた位置で扱う */
 
     /* in-band 認証(DH-HMAC-CHAP、nvmet_auth.c)。admin と IO の全キューで共有
      * (認証するのは admin キューだけ。IO キューの Connect は、admin の認証が
@@ -141,6 +141,7 @@ typedef struct {
      * Report / Get Log Page / Get Features の応答を組み立てる置き場。**受信バッファは応答の SEND が
      * 終わるまで投稿し直さない**ので、RDMA_READ / RDMA_WRITE が終わるまでほかに使われない。 */
     uint8_t  stage;
+    uint8_t  sig1;      /* 署名 mkey を借りている(NR_SIG_IDX / NR_SIG_MAP / NR_SIG_SENT。0 = 借りていない)*/
     uint8_t  defer;     /* 1 = 応答を今は送らない(Asynchronous Event Request)*/
     uint8_t  id_sel;    /* Identify の応答の出どころ(nvmet_rdma.c の NVMETR_ID_*)*/
     uint32_t cmp_off;   /* Compare: 比べ終えたバイト数(置き場 4096 バイトずつ RDMA_READ で引く)*/
@@ -169,6 +170,9 @@ typedef struct {
     uint32_t rra_max;
     unsigned rra_pending[NVMET_RDMA_MAX_PENDING];
     unsigned rra_pending_head, rra_pending_tail;
+    /* 署名 mkey の空きを待つスロット(RAM ディスクとの RDMA は必ず署名 mkey を通す。dif.h)*/
+    unsigned sigw[NVMET_RDMA_MAX_PENDING];
+    unsigned sigw_head, sigw_tail;
 } nvmet_rdma_pl_state_t;
 
 typedef struct nvmet_rdma_ctx nvmet_rdma_ctx_t;
@@ -204,6 +208,7 @@ struct nvmet_rdma_ctx {
     int      fab_data;            /* 1ならデータの相手は ctrl->fab_buf */
     uint64_t io_slba;             /* Write時、RDMA_READ完了後にram_diskへコミットする位置 */
     uint8_t  stage;               /* 1 なら置き場を使うコマンド(非パイプライン経路では扱わない)*/
+    uint8_t  np_sig1;             /* 非パイプライン経路で借りた署名 mkey(添字 + 1、0 = 無し)*/
     uint8_t  id_sel;
 
     /* SMART のカウンタ(このキューが処理した数。ログを作るときに足し合わせる)。 */
