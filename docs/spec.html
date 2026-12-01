@@ -240,6 +240,9 @@ code{
   background:var(--code-bg);padding:.12em .38em;border-radius:3px;
   border:1px solid color-mix(in srgb,var(--line) 70%,transparent);
 }
+/* 本文の中の長いコード(空白の無い 1 行)は折り返す。折り返さないとスマートフォンでページが横にはみ出し、
+   画面が縮んで目次の左が欠ける。表の中とコードの塊(.codewrap)は折り返さない */
+p code,li code,blockquote code{overflow-wrap:anywhere}
 .codewrap{overflow-x:auto;margin:0 0 18px;background:var(--code-bg);border:1px solid var(--line);border-radius:6px}
 /* 表とコードは中身の幅に合わせて広がり、本文より広ければ本文の外へはみ出して中央に置く
    (画面の幅 - 余白 と --wide で頭打ち、超えたら横スクロール)。狭い表は本文の幅のまま。 */
@@ -4564,8 +4567,15 @@ tools/udp6_echo.py   … 断片化した UDP を組み立てさせる</code></pr
   var rail = document.getElementById('rail'), toggle = document.getElementById('toggle');
   if(toggle){
     toggle.addEventListener('click', function(){ rail.classList.toggle('open'); });
+    // リンクの中は <span>(番号と名前)なので、押された要素ではなく近い <a> で見る
+    // (e.target.tagName === 'A' だとスマートフォンで章を選んでも目次が閉じなかった)
     rail.addEventListener('click', function(e){
-      if(e.target.tagName === 'A' && window.innerWidth <= 900) rail.classList.remove('open');
+      if(e.target.closest('a') && window.innerWidth <= 900) rail.classList.remove('open');
+    });
+    // 目次の外(本文)を押しても閉じる
+    document.addEventListener('click', function(e){
+      if(window.innerWidth <= 900 && rail.classList.contains('open') &&
+         !rail.contains(e.target) && !toggle.contains(e.target)) rail.classList.remove('open');
     });
   }
 })();
